@@ -1,13 +1,22 @@
+import os
+import io
 import time
 import json
+import logging
+import hashlib
+import threading
+import tempfile
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
 import re
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import yfinance as yf
 import streamlit as st
+
+logger = logging.getLogger(__name__)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # COMPLETE NSE/BSE STOCK UNIVERSE — 600+ STOCKS
@@ -308,6 +317,246 @@ US_STOCKS_SET = {
     "^GSPC", "^IXIC", "^DJI"
 }
 
+# Standard market presets (consolidated from legacy engine/data_loader.py)
+INDIAN_WATCHLIST = [
+    "RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS",
+    "ICICIBANK.NS", "TATAMOTORS.NS", "BHARTIARTL.NS", "SBIN.NS"
+]
+
+US_WATCHLIST = [
+    "NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA", "SPY", "QQQ"
+]
+
+INDIAN_INDICES = {"NIFTY 50": "^NSEI", "BANK NIFTY": "^NSEBANK", "SENSEX": "^BSESN"}
+US_INDICES = {"S&P 500": "^GSPC", "NASDAQ": "^IXIC", "DOW JONES": "^DJI"}
+
+def get_currency_symbol(ticker_symbol: str) -> str:
+    """Returns currency symbol based on exchange suffix."""
+    t = str(ticker_symbol or "").upper()
+    if t.endswith(".NS") or t.endswith(".BO") or t in {"^NSEI", "^NSEBANK", "^BSESN", "^CRSMID", "^CNXSC", "^INDIAVIX"}:
+        return "₹"
+    return "$"
+
+# ══════════════════════════════════════════════════════════════════════════════
+# STALE-WHILE-REVALIDATE (SWR) PERSISTENT CACHE
+# ══════════════════════════════════════════════════════════════════════════════
+_SWR_LOCK = threading.Lock()
+_SWR_MEM_CACHE: dict[str, dict] = {}
+_SWR_META: dict[str, dict] = {}
+
+def _resolve_cache_dir() -> Path:
+    env_dir = os.environ.get("XERCES_CACHE_DIR")
+    candidates = [
+        Path(env_dir) if env_dir else None,
+        Path(__file__).resolve().parent / "cache",
+        Path.cwd() / "data" / "cache",
+    ]
+    for c in candidates:
+        if c is None:
+            continue
+        try:
+            c.mkdir(parents=True, exist_ok=True)
+            return c
+        except Exception:
+            continue
+    fallback = Path(tempfile.gettempdir()) / "xerces_cache"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+def _cache_file_path(cache_key: str) -> Path:
+    digest = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:24]
+    return _resolve_cache_dir() / f"{digest}.json"
+
+def _serialize_payload(value, is_df: bool):
+    if is_df:
+        return {"kind": "df", "data": value.to_json(orient="split", date_format="iso")}
+    return {"kind": "json", "data": value}
+
+def _deserialize_payload(record: dict, is_df: bool):
+    payload = record.get("payload", {})
+    if is_df or payload.get("kind") == "df":
+        raw = payload.get("data")
+        if not raw:
+            return None
+        df = pd.read_json(io.StringIO(raw), orient="split")
+        if "Date" in df.columns:
+            try:
+                df["Date"] = pd.to_datetime(df["Date"])
+            except Exception:
+                pass
+        if "Datetime" in df.columns:
+            try:
+                df["Datetime"] = pd.to_datetime(df["Datetime"])
+            except Exception:
+                pass
+        return df
+    return payload.get("data")
+
+def _read_swr_cache(cache_key: str, is_df: bool) -> tuple[object | None, float | None]:
+    """Return (value, timestamp) from memory or disk cache, or (None, None)."""
+    with _SWR_LOCK:
+        mem = _SWR_MEM_CACHE.get(cache_key)
+        if mem is not None:
+            return mem["value"], mem["ts"]
+
+    path = _cache_file_path(cache_key)
+    if not path.exists():
+        return None, None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        ts = float(record.get("ts", 0.0))
+        val = _deserialize_payload(record, is_df=is_df)
+        if val is not None:
+            with _SWR_LOCK:
+                _SWR_MEM_CACHE[cache_key] = {"value": val, "ts": ts}
+            return val, ts
+    except Exception as exc:
+        logger.debug("SWR cache read failed for %s: %s", cache_key, exc)
+    return None, None
+
+def _write_swr_cache(cache_key: str, value, is_df: bool, ts: float | None = None):
+    now = time.time() if ts is None else ts
+    with _SWR_LOCK:
+        _SWR_MEM_CACHE[cache_key] = {"value": value, "ts": now}
+    try:
+        path = _cache_file_path(cache_key)
+        record = {
+            "key": cache_key,
+            "ts": now,
+            "payload": _serialize_payload(value, is_df=is_df),
+        }
+        tmp_path = path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(record), encoding="utf-8")
+        tmp_path.replace(path)
+    except Exception as exc:
+        logger.debug("SWR cache write failed for %s: %s", cache_key, exc)
+
+def _is_valid_value(value, is_df: bool) -> bool:
+    if value is None:
+        return False
+    if is_df:
+        return isinstance(value, pd.DataFrame) and not value.empty
+    if isinstance(value, (dict, list)):
+        return len(value) > 0
+    return True
+
+def _swr_fetch(
+    cache_key: str,
+    ttl_seconds: float,
+    fetch_fn,
+    is_df: bool = False,
+    allow_stale: bool = True,
+    max_retries: int = 1,
+    retry_backoff: float = 0.25,
+):
+    """
+    Stale-while-revalidate wrapper:
+    1. Returns cached entry immediately if age < ttl_seconds.
+    2. Attempts live fetch (with brief backoff retry on exception).
+    3. On failure or empty response (e.g. Yahoo Finance 429), falls back to stale cache.
+    """
+    cached_val, cached_ts = _read_swr_cache(cache_key, is_df=is_df)
+    now = time.time()
+    if cached_val is not None and cached_ts is not None and (now - cached_ts) < ttl_seconds:
+        with _SWR_LOCK:
+            _SWR_META[cache_key] = {"source": "fresh_cache", "ts": cached_ts, "stale": False}
+        return cached_val
+
+    fresh_val = None
+    last_err = None
+    for attempt in range(max_retries + 1):
+        try:
+            fresh_val = fetch_fn()
+            if _is_valid_value(fresh_val, is_df=is_df):
+                break
+        except Exception as exc:
+            last_err = exc
+        if attempt < max_retries:
+            time.sleep(retry_backoff * (attempt + 1))
+
+    if _is_valid_value(fresh_val, is_df=is_df):
+        _write_swr_cache(cache_key, fresh_val, is_df=is_df, ts=time.time())
+        with _SWR_LOCK:
+            _SWR_META[cache_key] = {"source": "live", "ts": time.time(), "stale": False}
+        return fresh_val
+
+    if allow_stale and cached_val is not None:
+        logger.warning(
+            "Live fetch failed for %s (%s); serving stale cached data.",
+            cache_key,
+            last_err or "empty response",
+        )
+        with _SWR_LOCK:
+            _SWR_META[cache_key] = {"source": "stale_cache", "ts": cached_ts, "stale": True}
+        return cached_val
+
+    with _SWR_LOCK:
+        _SWR_META[cache_key] = {"source": "miss", "ts": None, "stale": False}
+    return None
+
+def get_swr_cache_status(cache_key: str | None = None) -> dict:
+    """Return SWR cache telemetry for diagnostics and tests."""
+    with _SWR_LOCK:
+        if cache_key is not None:
+            return dict(_SWR_META.get(cache_key, {"source": "unknown", "ts": None, "stale": False}))
+        return {k: dict(v) for k, v in _SWR_META.items()}
+
+def clear_swr_cache(remove_disk: bool = True):
+    """Clear in-memory (and optionally on-disk) SWR cache entries."""
+    with _SWR_LOCK:
+        _SWR_MEM_CACHE.clear()
+        _SWR_META.clear()
+    if remove_disk:
+        cache_dir = _resolve_cache_dir()
+        for f in cache_dir.glob("*.json"):
+            try:
+                f.unlink()
+            except Exception:
+                pass
+
+def get_stock_info(ticker_symbol: str) -> dict:
+    """Fetch company info, current price details, and currency with SWR fallback."""
+    currency_symbol = get_currency_symbol(ticker_symbol)
+    fallback = {
+        "symbol": ticker_symbol,
+        "name": ticker_symbol,
+        "sector": "N/A",
+        "industry": "N/A",
+        "current_price": 0.0,
+        "prev_close": 0.0,
+        "change_pct": 0.0,
+        "currency_symbol": currency_symbol,
+        "fiftyTwoWeekHigh": 0.0,
+        "fiftyTwoWeekLow": 0.0,
+        "marketCap": 0,
+    }
+
+    def _fetch():
+        t = yf.Ticker(ticker_symbol)
+        info = t.info or {}
+        if not info:
+            return None
+        name = info.get("shortName", info.get("longName", ticker_symbol))
+        price = info.get("currentPrice", info.get("regularMarketPrice", info.get("previousClose", 0.0))) or 0.0
+        prev_close = info.get("previousClose", price) or price
+        change_pct = ((price - prev_close) / prev_close) * 100 if prev_close > 0 else 0.0
+        return {
+            "symbol": ticker_symbol,
+            "name": name,
+            "sector": info.get("sector", "N/A"),
+            "industry": info.get("industry", "N/A"),
+            "current_price": price,
+            "prev_close": prev_close,
+            "change_pct": round(change_pct, 2),
+            "currency_symbol": currency_symbol,
+            "fiftyTwoWeekHigh": info.get("fiftyTwoWeekHigh", 0.0),
+            "fiftyTwoWeekLow": info.get("fiftyTwoWeekLow", 0.0),
+            "marketCap": info.get("marketCap", 0),
+        }
+
+    res = _swr_fetch(f"info:{ticker_symbol.upper()}", ttl_seconds=3600, fetch_fn=_fetch, is_df=False, max_retries=0)
+    return res if isinstance(res, dict) else fallback
+
 def resolve_ticker(ticker_input: str, market_mode: str = "Indian Market") -> str:
     ticker_input = ticker_input.strip().upper()
     if ticker_input in COMMODITY_ALIASES:
@@ -363,17 +612,28 @@ def load_ohlcv(ticker: str, period: str = "5y") -> pd.DataFrame | None:
         except Exception:
             return None
 
-    df = _fetch(ticker)
-    if df is not None:
-        return df
-    base = ticker.replace(".NS", "").replace(".BO", "").upper()
-    alias = SYMBOL_ALIASES.get(base)
-    if alias:
-        suffix = ".NS" if ".BO" not in ticker else ".BO"
-        return _fetch(f"{alias}{suffix}")
-    if ticker.endswith(".NS"):
-        return _fetch(ticker.replace(".NS", ".BO"))
-    return None
+    def _fetch_with_fallback():
+        df = _fetch(ticker)
+        if df is not None:
+            return df
+        base = ticker.replace(".NS", "").replace(".BO", "").upper()
+        alias = SYMBOL_ALIASES.get(base)
+        if alias:
+            suffix = ".NS" if ".BO" not in ticker else ".BO"
+            df = _fetch(f"{alias}{suffix}")
+            if df is not None:
+                return df
+        if ticker.endswith(".NS"):
+            return _fetch(ticker.replace(".NS", ".BO"))
+        return None
+
+    return _swr_fetch(
+        f"ohlcv:{ticker.upper()}:{period}",
+        ttl_seconds=3600,
+        fetch_fn=_fetch_with_fallback,
+        is_df=True,
+        max_retries=1,
+    )
 
 def _download_raw(ticker: str, period: str = "1y") -> pd.DataFrame | None:
     try:
@@ -403,15 +663,17 @@ def load_indices(market_mode: str = "Indian Market") -> dict[str, pd.DataFrame]:
         tickers = ["^NSEI","^NSEBANK","^BSESN","^CRSMID","^CNXSC","^INDIAVIX"]
     results = {}
     for t in tickers:
-        try:
-            d = yf.download(t, period="5d", interval="1d", auto_adjust=True, progress=False)
-            if d is not None and not d.empty:
-                if isinstance(d.columns, pd.MultiIndex):
-                    d.columns = d.columns.get_level_values(0)
-                d = d.reset_index()
-                results[t] = d
-        except Exception:
-            pass
+        def _fetch_idx(sym=t):
+            d = yf.download(sym, period="5d", interval="1d", auto_adjust=True, progress=False)
+            if d is None or d.empty:
+                return None
+            if isinstance(d.columns, pd.MultiIndex):
+                d.columns = d.columns.get_level_values(0)
+            return d.reset_index()
+
+        d = _swr_fetch(f"index:{t.upper()}", ttl_seconds=1800, fetch_fn=_fetch_idx, is_df=True, max_retries=0)
+        if d is not None and not d.empty:
+            results[t] = d
     return results
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -460,7 +722,8 @@ def fetch_fii_dii():
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.nseindia.com/market-data/fii-dii-activity",
     }
-    try:
+
+    def _fetch():
         req = urllib.request.Request(url, headers=headers)
         main_req = urllib.request.Request("https://www.nseindia.com", headers=headers)
         import http.cookiejar
@@ -469,10 +732,9 @@ def fetch_fii_dii():
         opener.open(main_req, timeout=8)
         time.sleep(0.5)
         with opener.open(req, timeout=8) as r:
-            data = json.loads(r.read().decode())
-        return data
-    except Exception:
-        return None
+            return json.loads(r.read().decode())
+
+    return _swr_fetch("fii_dii:nse", ttl_seconds=1800, fetch_fn=_fetch, is_df=False, max_retries=0)
 
 def parse_fii_dii(data):
     if not data:
@@ -513,7 +775,8 @@ def fetch_options_chain(symbol: str):
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": f"https://www.nseindia.com/get-quotes/derivatives?symbol={clean}",
     }
-    try:
+
+    def _fetch():
         import http.cookiejar
         cj   = http.cookiejar.CookieJar()
         opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
@@ -523,8 +786,8 @@ def fetch_options_chain(symbol: str):
         req = urllib.request.Request(url, headers=headers)
         with opener.open(req, timeout=10) as r:
             return json.loads(r.read().decode())
-    except Exception:
-        return None
+
+    return _swr_fetch(f"opt_chain:{clean}", ttl_seconds=900, fetch_fn=_fetch, is_df=False, max_retries=0)
 
 def parse_options_chain(data, spot_price: float):
     if not data:
@@ -604,43 +867,42 @@ def fetch_fundamentals(symbol: str) -> tuple[dict, str]:
     clean = symbol.replace(".NS", "").replace(".BO", "").upper()
     url   = f"https://www.screener.in/company/{clean}/consolidated/"
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as r:
-            html = r.read().decode("utf-8", errors="ignore")
-    except Exception:
+
+    def _fetch():
+        used_url = url
         try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as r:
+                html = r.read().decode("utf-8", errors="ignore")
+        except Exception:
             url2 = f"https://www.screener.in/company/{clean}/"
             req2 = urllib.request.Request(url2, headers=headers)
             with urllib.request.urlopen(req2, timeout=10) as r:
                 html = r.read().decode("utf-8", errors="ignore")
-            url = url2
-        except Exception:
-            return {}, url
+            used_url = url2
 
-    pe   = _sane(_parse_ratio_li(html, "Stock P/E"),         0, 500)
-    pb   = _sane(_parse_ratio_li(html, "Price to Book value"), 0, 100)
-    roe  = _sane(_parse_ratio_li(html, "ROE"),                -100, 100)
-    roce = _sane(_parse_ratio_li(html, "ROCE"),               -100, 100)
-    de   = _sane(_parse_ratio_li(html, "Debt to equity"),      0, 20)
-    prom = _sane(_parse_ratio_li(html, "Promoter holding"),    0, 100)
-    eps  = _sane(_parse_ratio_li(html, "EPS"),                -1000, 100000)
-    dy   = _sane(_parse_ratio_li(html, "Dividend Yield"),       0, 25)
+        ratios = {
+            "P/E Ratio":      _sane(_parse_ratio_li(html, "Stock P/E"),         0, 500),
+            "P/B Ratio":      _sane(_parse_ratio_li(html, "Price to Book value"), 0, 100),
+            "ROE (%)":        _sane(_parse_ratio_li(html, "ROE"),                -100, 100),
+            "ROCE (%)":       _sane(_parse_ratio_li(html, "ROCE"),               -100, 100),
+            "Debt/Equity":    _sane(_parse_ratio_li(html, "Debt to equity"),      0, 20),
+            "Promoter Hold%": _sane(_parse_ratio_li(html, "Promoter holding"),    0, 100),
+            "EPS (TTM)":      _sane(_parse_ratio_li(html, "EPS"),                -1000, 100000),
+            "Div Yield (%)":  _sane(_parse_ratio_li(html, "Dividend Yield"),       0, 25),
+        }
+        if not any(v is not None for v in ratios.values()):
+            return None
+        return {"ratios": ratios, "url": used_url}
 
-    return {
-        "P/E Ratio":      pe,
-        "P/B Ratio":      pb,
-        "ROE (%)":        roe,
-        "ROCE (%)":       roce,
-        "Debt/Equity":    de,
-        "Promoter Hold%": prom,
-        "EPS (TTM)":      eps,
-        "Div Yield (%)":  dy,
-    }, url
+    cached = _swr_fetch(f"fundamentals:{clean}", ttl_seconds=86400, fetch_fn=_fetch, is_df=False, max_retries=0)
+    if isinstance(cached, dict) and "ratios" in cached:
+        return cached["ratios"], cached.get("url", url)
+    return {}, url
 
 @st.cache_data(ttl=300, show_spinner=False)
 def load_intraday(ticker: str, interval: str = "5m", period: str = "5d") -> pd.DataFrame | None:
-    try:
+    def _fetch():
         df = yf.download(ticker, period=period, interval=interval,
                          auto_adjust=True, progress=False, timeout=10)
         if df is None or df.empty:
@@ -650,5 +912,11 @@ def load_intraday(ticker: str, interval: str = "5m", period: str = "5d") -> pd.D
         df = df.reset_index()
         df.columns = [str(c).strip() for c in df.columns]
         return df
-    except Exception:
-        return None
+
+    return _swr_fetch(
+        f"intraday:{ticker.upper()}:{interval}:{period}",
+        ttl_seconds=300,
+        fetch_fn=_fetch,
+        is_df=True,
+        max_retries=1,
+    )

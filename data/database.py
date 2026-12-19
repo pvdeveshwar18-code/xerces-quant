@@ -1,12 +1,21 @@
 """
 SQLite Local Database Storage Engine for Xerces.
-Persists broker credentials, watchlists, trade journal records, and settings permanently.
+Persists broker credentials, notification webhooks, watchlists, alerts,
+trade journal records, and migration metadata permanently.
 """
 
 import sqlite3
 import os
 import json
+import datetime
 from pathlib import Path
+from typing import Optional
+import pandas as pd
+
+JOURNAL_COLS = [
+    "Date", "Ticker", "Side", "Qty", "Entry", "Exit",
+    "P&L (₹)", "P&L %", "Strategy", "Notes"
+]
 
 def _resolve_data_dir() -> Path:
     """Pick a writable data directory without tying the app to one machine."""
@@ -32,77 +41,151 @@ def _resolve_data_dir() -> Path:
 
 DB_PATH = _resolve_data_dir() / "xerces.db"
 
-def init_db():
-    """Initialize SQLite database schema."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    
-    # 1. Credentials Table
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS broker_credentials (
-        broker_name TEXT PRIMARY KEY,
-        credentials_json TEXT,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    """)
-    
-    # 2. Watchlist Table
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS watchlist (
-        ticker TEXT PRIMARY KEY,
-        name TEXT,
-        market TEXT,
-        target_entry REAL,
-        added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    """)
-    
-    # 3. Trade Journal Table
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS trade_journal (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        date TEXT,
-        ticker TEXT,
-        action TEXT,
-        quantity INTEGER,
-        entry_price REAL,
-        exit_price REAL,
-        pnl REAL,
-        notes TEXT,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    """)
-    
-    conn.commit()
-    conn.close()
+def _connect(db_path: Optional[Path | str] = None, ensure_schema: bool = True) -> sqlite3.Connection:
+    target = Path(db_path) if db_path is not None else DB_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    need_init = ensure_schema and not target.exists()
+    conn = sqlite3.connect(target)
+    if need_init:
+        conn.close()
+        init_db(db_path=target)
+        return sqlite3.connect(target)
+    return conn
+
+def init_db(db_path: Optional[Path | str] = None):
+    """Initialize SQLite database schema (idempotent & non-destructive)."""
+    conn = _connect(db_path, ensure_schema=False)
+    try:
+        cursor = conn.cursor()
+
+        # 1. Credentials Table
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS broker_credentials (
+            broker_name TEXT PRIMARY KEY,
+            credentials_json TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+        # 2. Watchlist Table
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS watchlist (
+            ticker TEXT PRIMARY KEY,
+            name TEXT,
+            market TEXT,
+            target_entry REAL,
+            added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+        # 3. Trade Journal Table
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS trade_journal (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT,
+            ticker TEXT,
+            action TEXT,
+            quantity INTEGER,
+            entry_price REAL,
+            exit_price REAL,
+            pnl REAL,
+            notes TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+        # Non-destructive schema evolution for full UI journal fidelity
+        cursor.execute("PRAGMA table_info(trade_journal)")
+        existing_cols = {row[1] for row in cursor.fetchall()}
+        if "pnl_pct" not in existing_cols:
+            cursor.execute("ALTER TABLE trade_journal ADD COLUMN pnl_pct REAL DEFAULT 0.0")
+        if "strategy" not in existing_cols:
+            cursor.execute("ALTER TABLE trade_journal ADD COLUMN strategy TEXT DEFAULT ''")
+
+        # 4. Alerts Table
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS alerts (
+            id TEXT PRIMARY KEY,
+            ticker TEXT,
+            name TEXT,
+            kind TEXT,
+            op TEXT,
+            value REAL,
+            created TEXT,
+            triggered INTEGER DEFAULT 0,
+            triggered_at TEXT,
+            last_val REAL
+        )
+        """)
+
+        # 5. App Metadata / Migration flags
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS app_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+        conn.commit()
+    finally:
+        conn.close()
 
 # Initialize DB schema on import
 init_db()
 
-def save_broker_credentials(broker_name: str, creds_dict: dict | str):
-    """Save or update broker credentials in SQLite."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    if isinstance(creds_dict, dict):
-        payload = json.dumps(creds_dict)
-    elif isinstance(creds_dict, str):
-        payload = creds_dict
-    else:
-        payload = "{}"
-    cursor.execute(
-        "INSERT OR REPLACE INTO broker_credentials (broker_name, credentials_json) VALUES (?, ?)",
-        (broker_name, payload)
-    )
-    conn.commit()
-    conn.close()
+# ── Migration Meta Helpers ──────────────────────────────────────────────────
+def _get_meta(key: str, db_path: Optional[Path | str] = None) -> Optional[str]:
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM app_meta WHERE key = ?", (key,))
+        row = cur.fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
 
-def load_broker_credentials(broker_name: str) -> dict:
+def _set_meta(key: str, value: str, db_path: Optional[Path | str] = None):
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+            (key, str(value)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+# ── Credentials & Notifications ─────────────────────────────────────────────
+def save_broker_credentials(broker_name: str, creds_dict: dict | str, db_path: Optional[Path | str] = None):
+    """Save or update broker credentials in SQLite."""
+    conn = _connect(db_path)
+    try:
+        cursor = conn.cursor()
+        if isinstance(creds_dict, dict):
+            payload = json.dumps(creds_dict)
+        elif isinstance(creds_dict, str):
+            payload = creds_dict
+        else:
+            payload = "{}"
+        cursor.execute(
+            "INSERT OR REPLACE INTO broker_credentials (broker_name, credentials_json) VALUES (?, ?)",
+            (broker_name, payload)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+def load_broker_credentials(broker_name: str, db_path: Optional[Path | str] = None) -> dict:
     """Load broker credentials from SQLite as a dictionary."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT credentials_json FROM broker_credentials WHERE broker_name = ?", (broker_name,))
-    row = cursor.fetchone()
-    conn.close()
+    conn = _connect(db_path)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT credentials_json FROM broker_credentials WHERE broker_name = ?", (broker_name,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
     if row and row[0]:
         try:
             val = row[0]
@@ -116,32 +199,344 @@ def load_broker_credentials(broker_name: str) -> dict:
             return {}
     return {}
 
-def save_notification_config(config_dict: dict):
+def save_notification_config(config_dict: dict, db_path: Optional[Path | str] = None):
     """Save Telegram/Discord webhook notification settings in SQLite."""
-    save_broker_credentials("notification_webhooks", config_dict)
+    save_broker_credentials("notification_webhooks", config_dict, db_path=db_path)
 
-def load_notification_config() -> dict:
+def load_notification_config(db_path: Optional[Path | str] = None) -> dict:
     """Load saved notification configuration from SQLite."""
-    return load_broker_credentials("notification_webhooks")
+    return load_broker_credentials("notification_webhooks", db_path=db_path)
 
-def save_journal_entry(date: str, ticker: str, action: str, quantity: int, entry_price: float, exit_price: float = 0.0, notes: str = ""):
-    """Save trade journal entry."""
-    pnl = (exit_price - entry_price) * quantity if exit_price > 0 and action == "BUY" else (entry_price - exit_price) * quantity if exit_price > 0 else 0.0
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO trade_journal (date, ticker, action, quantity, entry_price, exit_price, pnl, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (date, ticker, action, quantity, entry_price, exit_price, pnl, notes)
-    )
-    conn.commit()
-    conn.close()
+# ── Watchlist CRUD ──────────────────────────────────────────────────────────
+def load_watchlist_db(db_path: Optional[Path | str] = None) -> list[dict]:
+    """Load all watchlist rows as list of dicts matching legacy JSON format."""
+    conn = _connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT ticker, name, market, target_entry, added_at FROM watchlist ORDER BY added_at ASC")
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        item = {
+            "ticker": r["ticker"],
+            "name": r["name"] or r["ticker"],
+            "added": r["added_at"] or "",
+        }
+        if r["market"]:
+            item["market"] = r["market"]
+        if r["target_entry"] is not None:
+            item["target_entry"] = r["target_entry"]
+        out.append(item)
+    return out
 
-def get_journal_entries() -> list:
+def save_watchlist_db(items: list[dict], db_path: Optional[Path | str] = None):
+    """Atomically replace watchlist rows in SQLite."""
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM watchlist")
+        for w in (items or []):
+            ticker = str(w.get("ticker", "")).strip()
+            if not ticker:
+                continue
+            cur.execute(
+                "INSERT OR REPLACE INTO watchlist (ticker, name, market, target_entry, added_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    ticker,
+                    str(w.get("name", ticker)),
+                    w.get("market"),
+                    w.get("target_entry"),
+                    w.get("added") or w.get("added_at") or datetime.datetime.now().isoformat(),
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+def add_watchlist_db(ticker: str, name: str, db_path: Optional[Path | str] = None) -> bool:
+    """Insert ticker into watchlist if absent; return True if added."""
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT 1 FROM watchlist WHERE ticker = ?", (ticker,))
+        if cur.fetchone():
+            return False
+        cur.execute(
+            "INSERT INTO watchlist (ticker, name, added_at) VALUES (?, ?, ?)",
+            (ticker, name, datetime.datetime.now().isoformat()),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+def remove_watchlist_db(ticker: str, db_path: Optional[Path | str] = None):
+    """Remove ticker from watchlist."""
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM watchlist WHERE ticker = ?", (ticker,))
+        conn.commit()
+    finally:
+        conn.close()
+
+# ── Alerts CRUD ─────────────────────────────────────────────────────────────
+def load_alerts_db(db_path: Optional[Path | str] = None) -> list[dict]:
+    """Load all alerts from SQLite as list of dicts matching legacy JSON format."""
+    conn = _connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT id, ticker, name, kind, op, value, created, triggered, triggered_at, last_val FROM alerts ORDER BY rowid ASC")
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    return [
+        {
+            "id": r["id"],
+            "ticker": r["ticker"],
+            "name": r["name"],
+            "kind": r["kind"],
+            "op": r["op"],
+            "value": float(r["value"]) if r["value"] is not None else 0.0,
+            "created": r["created"],
+            "triggered": bool(r["triggered"]),
+            "triggered_at": r["triggered_at"],
+            "last_val": float(r["last_val"]) if r["last_val"] is not None else None,
+        }
+        for r in rows
+    ]
+
+def save_alerts_db(items: list[dict], db_path: Optional[Path | str] = None):
+    """Atomically replace alerts rows in SQLite."""
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM alerts")
+        for a in (items or []):
+            aid = str(a.get("id", "")).strip()
+            if not aid:
+                continue
+            cur.execute(
+                """INSERT OR REPLACE INTO alerts
+                   (id, ticker, name, kind, op, value, created, triggered, triggered_at, last_val)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    aid,
+                    a.get("ticker", ""),
+                    a.get("name", ""),
+                    a.get("kind", "price"),
+                    a.get("op", ">"),
+                    float(a.get("value", 0.0) or 0.0),
+                    a.get("created") or datetime.datetime.now().isoformat(),
+                    1 if a.get("triggered") else 0,
+                    a.get("triggered_at"),
+                    float(a["last_val"]) if a.get("last_val") is not None else None,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+def add_alert_db(ticker: str, name: str, kind: str, op: str, value: float, db_path: Optional[Path | str] = None) -> dict:
+    """Create and persist a new price/RSI alert in SQLite."""
+    alert = {
+        "id": f"{ticker}_{kind}_{op}_{value}_{int(datetime.datetime.now().timestamp() * 1000)}",
+        "ticker": ticker,
+        "name": name,
+        "kind": kind,
+        "op": op,
+        "value": float(value),
+        "created": datetime.datetime.now().isoformat(),
+        "triggered": False,
+        "triggered_at": None,
+        "last_val": None,
+    }
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """INSERT OR REPLACE INTO alerts
+               (id, ticker, name, kind, op, value, created, triggered, triggered_at, last_val)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                alert["id"], alert["ticker"], alert["name"], alert["kind"],
+                alert["op"], alert["value"], alert["created"], 0, None, None,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return alert
+
+def delete_alert_db(alert_id: str, db_path: Optional[Path | str] = None):
+    """Delete an alert by ID from SQLite."""
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM alerts WHERE id = ?", (alert_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+# ── Trade Journal CRUD ──────────────────────────────────────────────────────
+def save_journal_entry(date: str, ticker: str, action: str, quantity: int, entry_price: float, exit_price: float = 0.0, notes: str = "", pnl_pct: float = 0.0, strategy: str = "", db_path: Optional[Path | str] = None):
+    """Save single trade journal entry."""
+    pnl = (exit_price - entry_price) * quantity if exit_price > 0 and str(action).upper() in ("BUY", "LONG") else (entry_price - exit_price) * quantity if exit_price > 0 else 0.0
+    conn = _connect(db_path)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """INSERT INTO trade_journal
+               (date, ticker, action, quantity, entry_price, exit_price, pnl, pnl_pct, strategy, notes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (date, ticker, action, quantity, entry_price, exit_price, pnl, pnl_pct, strategy, notes)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+def get_journal_entries(db_path: Optional[Path | str] = None) -> list:
     """Get all trade journal entries as list of dicts."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM trade_journal ORDER BY id DESC")
-    rows = cursor.fetchall()
-    conn.close()
+    conn = _connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM trade_journal ORDER BY id DESC")
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
     return [dict(r) for r in rows]
+
+def load_journal_df_db(db_path: Optional[Path | str] = None) -> pd.DataFrame:
+    """Load trade journal from SQLite as a DataFrame with UI JOURNAL_COLS schema."""
+    conn = _connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute(
+            """SELECT date, ticker, action, quantity, entry_price, exit_price, pnl, pnl_pct, strategy, notes
+               FROM trade_journal ORDER BY id ASC"""
+        )
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return pd.DataFrame(columns=JOURNAL_COLS)
+    records = []
+    for r in rows:
+        records.append({
+            "Date": str(r["date"] or ""),
+            "Ticker": str(r["ticker"] or ""),
+            "Side": str(r["action"] or "LONG"),
+            "Qty": int(r["quantity"] or 0),
+            "Entry": float(r["entry_price"] or 0.0),
+            "Exit": float(r["exit_price"] or 0.0),
+            "P&L (₹)": float(r["pnl"] or 0.0),
+            "P&L %": float(r["pnl_pct"] or 0.0),
+            "Strategy": str(r["strategy"] or ""),
+            "Notes": str(r["notes"] or ""),
+        })
+    return pd.DataFrame(records, columns=JOURNAL_COLS)
+
+def save_journal_df_db(df: pd.DataFrame, db_path: Optional[Path | str] = None):
+    """Atomically replace SQLite trade_journal rows from a UI DataFrame."""
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM trade_journal")
+        if df is not None and not df.empty:
+            for _, row in df.iterrows():
+                try:
+                    qty = int(float(row.get("Qty", 0) or 0))
+                except (ValueError, TypeError):
+                    qty = 0
+                try:
+                    ent = float(row.get("Entry", 0.0) or 0.0)
+                except (ValueError, TypeError):
+                    ent = 0.0
+                try:
+                    ex = float(row.get("Exit", 0.0) or 0.0)
+                except (ValueError, TypeError):
+                    ex = 0.0
+                try:
+                    pnl = float(row.get("P&L (₹)", 0.0) or 0.0)
+                except (ValueError, TypeError):
+                    pnl = 0.0
+                try:
+                    pnl_pct = float(row.get("P&L %", 0.0) or 0.0)
+                except (ValueError, TypeError):
+                    pnl_pct = 0.0
+                cur.execute(
+                    """INSERT INTO trade_journal
+                       (date, ticker, action, quantity, entry_price, exit_price, pnl, pnl_pct, strategy, notes)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        str(row.get("Date", "") or ""),
+                        str(row.get("Ticker", "") or ""),
+                        str(row.get("Side", "LONG") or "LONG"),
+                        qty, ent, ex, pnl, pnl_pct,
+                        str(row.get("Strategy", "") or ""),
+                        str(row.get("Notes", "") or ""),
+                    ),
+                )
+        conn.commit()
+    finally:
+        conn.close()
+
+# ── One-Time Non-Destructive Legacy Migration ───────────────────────────────
+def migrate_legacy_files(data_dir: Optional[Path | str] = None, db_path: Optional[Path | str] = None) -> dict:
+    """
+    One-time non-destructive import of legacy watchlist.json, alerts.json,
+    and journal.csv into SQLite. Legacy files are preserved on disk.
+    """
+    base = Path(data_dir) if data_dir is not None else _resolve_data_dir()
+    init_db(db_path=db_path)
+    migrated = {"watchlist": 0, "alerts": 0, "journal": 0}
+
+    # Watchlist
+    if _get_meta("migrated_watchlist", db_path=db_path) != "1":
+        wl_file = base / "watchlist.json"
+        if wl_file.exists() and not load_watchlist_db(db_path=db_path):
+            try:
+                items = json.loads(wl_file.read_text(encoding="utf-8"))
+                if isinstance(items, list) and items:
+                    save_watchlist_db(items, db_path=db_path)
+                    migrated["watchlist"] = len(items)
+            except Exception:
+                pass
+        _set_meta("migrated_watchlist", "1", db_path=db_path)
+
+    # Alerts
+    if _get_meta("migrated_alerts", db_path=db_path) != "1":
+        al_file = base / "alerts.json"
+        if al_file.exists() and not load_alerts_db(db_path=db_path):
+            try:
+                items = json.loads(al_file.read_text(encoding="utf-8"))
+                if isinstance(items, list) and items:
+                    save_alerts_db(items, db_path=db_path)
+                    migrated["alerts"] = len(items)
+            except Exception:
+                pass
+        _set_meta("migrated_alerts", "1", db_path=db_path)
+
+    # Journal
+    if _get_meta("migrated_journal", db_path=db_path) != "1":
+        j_file = base / "journal.csv"
+        if j_file.exists() and load_journal_df_db(db_path=db_path).empty:
+            try:
+                df = pd.read_csv(j_file, encoding="utf-8")
+                if not df.empty:
+                    for c in JOURNAL_COLS:
+                        if c not in df.columns:
+                            df[c] = ""
+                    save_journal_df_db(df[JOURNAL_COLS], db_path=db_path)
+                    migrated["journal"] = len(df)
+            except Exception:
+                pass
+        _set_meta("migrated_journal", "1", db_path=db_path)
+
+    return migrated

@@ -129,5 +129,90 @@ def render_backtest_tab(df: pd.DataFrame, selected_name: str, backtest_strategy:
                         st.info(f"Order ID: `{res.get('order_id')}` | Status: `{res.get('status')}` | SL: ₹{live_eval['stop_loss']} | TP: ₹{live_eval['take_profit']}")
                     except Exception as e:
                         st.error(f"Execution Error: {e}")
+
+        # Background Auto-Trading Daemon Panel
+        with st.expander("🤖 Background Auto-Trading Daemon (Continuous Scanner)", expanded=False):
+            from analytics.strategy_bot import get_auto_trader
+            from data.storage import load_watchlist
+
+            daemon = get_auto_trader()
+            status = daemon.get_status()
+            is_running = status["running"]
+            d_clr = "#00e87a" if is_running else "#8a99ad"
+            d_lbl = "🟢 RUNNING" if is_running else "⚪ STOPPED"
+
+            st.markdown(
+                f"<div class='glass-card' style='border-left:4px solid {d_clr};padding:8px 12px;margin-bottom:10px;'>"
+                f"<b>Status:</b> <span style='color:{d_clr};'>{d_lbl}</span> &nbsp;·&nbsp; "
+                f"<b>Cycles:</b> {status['cycles_run']} &nbsp;·&nbsp; "
+                f"<b>Orders Placed:</b> {status['total_orders']} &nbsp;·&nbsp; "
+                f"<b>Last Run:</b> {status['last_run_at'] or 'Never'}"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+            wl_tickers = [w["ticker"] for w in load_watchlist() if w.get("ticker")]
+            default_tickers = list(dict.fromkeys([selected_name] + wl_tickers))
+            col_d1, col_d2, col_d3, col_d4 = st.columns([1.4, 1, 1, 1])
+            with col_d1:
+                d_tickers_raw = st.text_input(
+                    "Watchlist Tickers (comma-separated):",
+                    value=", ".join(default_tickers),
+                    key=f"daemon_tickers_{selected_name}",
+                )
+            with col_d2:
+                d_interval_min = st.selectbox(
+                    "Scan Interval:",
+                    [1, 5, 15, 30],
+                    index=1,
+                    format_func=lambda m: f"Every {m} min",
+                    key=f"daemon_interval_{selected_name}",
+                )
+            with col_d3:
+                d_qty = st.number_input("Qty / Signal:", min_value=1, value=10, step=1, key=f"daemon_qty_{selected_name}")
+            with col_d4:
+                d_paper = st.checkbox("Paper Mode (Safe)", value=True, key=f"daemon_paper_{selected_name}")
+                d_mkt_only = st.checkbox("IST Market Hours Only", value=True, key=f"daemon_mkt_{selected_name}")
+
+            d_tickers = [t.strip() for t in d_tickers_raw.split(",") if t.strip()]
+            b_d1, b_d2, b_d3 = st.columns(3)
+            with b_d1:
+                if st.button("▶ Start Daemon", use_container_width=True, disabled=is_running, key=f"daemon_start_{selected_name}"):
+                    daemon.configure(
+                        watchlist=d_tickers,
+                        strategy_name=backtest_strategy,
+                        broker_name=dep_broker,
+                        quantity=int(d_qty),
+                        interval_seconds=float(d_interval_min * 60),
+                        paper_mode=bool(d_paper),
+                        market_hours_only=bool(d_mkt_only),
+                    )
+                    daemon.start()
+                    st.success("Background auto-trading daemon started.")
+                    st.rerun()
+            with b_d2:
+                if st.button("⏹ Stop Daemon", use_container_width=True, disabled=not is_running, key=f"daemon_stop_{selected_name}"):
+                    daemon.stop()
+                    st.info("Background auto-trading daemon stopped.")
+                    st.rerun()
+            with b_d3:
+                if st.button("🔍 Run 1 Cycle Now", use_container_width=True, key=f"daemon_once_{selected_name}"):
+                    daemon.configure(
+                        watchlist=d_tickers,
+                        strategy_name=backtest_strategy,
+                        broker_name=dep_broker,
+                        quantity=int(d_qty),
+                        paper_mode=bool(d_paper),
+                        market_hours_only=bool(d_mkt_only),
+                    )
+                    with st.spinner("Running single strategy evaluation cycle..."):
+                        cycle_res = daemon.run_once()
+                    st.success(f"Cycle complete ({len(cycle_res)} items evaluated).")
+                    st.rerun()
+
+            if status["last_error"]:
+                st.warning(f"Last daemon error: {status['last_error']}")
+            if status["recent_events"]:
+                st.dataframe(pd.DataFrame(status["recent_events"]), use_container_width=True, hide_index=True)
     else:
         st.info("No signals generated. Try a different stock or strategy.")

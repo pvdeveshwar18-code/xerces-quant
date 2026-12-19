@@ -94,15 +94,17 @@ def execute_order(
     quantity: int,
     price: float = 0.0,
     order_type: str = "MKT",
-    credentials: dict = None
+    credentials: dict = None,
+    paper_mode: bool | None = None,
 ) -> dict:
     """
     Executes order on selected broker adapter or in paper trading mode.
     All executions are safely audited to SQLite and session state.
     """
     creds = _resolve_broker_credentials(broker_name, credentials)
-    # Check paper mode from session state or config
-    paper_mode = st.session_state.get("paper_mode", st.session_state.get("config", {}).get("PAPER_MODE", True))
+    # Use explicit override if provided (safe for background daemon threads)
+    if paper_mode is None:
+        paper_mode = st.session_state.get("paper_mode", st.session_state.get("config", {}).get("PAPER_MODE", True))
 
     if paper_mode:
         sim_order_id = f"SIM_{broker_name[:3].upper()}_{int(time.time())}"

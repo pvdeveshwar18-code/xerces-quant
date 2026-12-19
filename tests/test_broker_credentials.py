@@ -13,8 +13,11 @@ class TestBrokerCredentials(unittest.TestCase):
         self.db = importlib.reload(db)
 
     def tearDown(self):
-        self.temp_dir.cleanup()
         os.environ.pop("XERCES_DATA_DIR", None)
+        import importlib
+        import data.database as db
+        importlib.reload(db)
+        self.temp_dir.cleanup()
 
     def test_save_and_load_credentials_dict(self):
         broker_name = "Kotak Neo (NSE/BSE)"

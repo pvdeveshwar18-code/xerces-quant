@@ -1,6 +1,6 @@
 import pandas as pd
 import numpy as np
-from engine.data_loader import get_currency_symbol
+from data.loader import get_currency_symbol
 
 def generate_exit_strategy(
     ticker: str,
