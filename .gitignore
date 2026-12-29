@@ -11,6 +11,8 @@ data/*.sqlite3
 
 # Secrets and local config
 .env
+.xerces.key
+data/.xerces.key
 .portfolio_cache.json
 .venv/
 env/

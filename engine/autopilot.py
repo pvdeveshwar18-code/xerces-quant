@@ -869,19 +869,372 @@ def run_autopilot_cycle(
         "scorecard": grade_res["scorecard"],
     }
     report["brief_markdown"] = format_opportunity_brief(report)
+    report["watch_actions"] = check_open_position_actions(data_map=data_map, db_path=db_path)
+    report["stress_test"] = run_portfolio_stress_backtest(
+        market=mk,
+        capital=capital,
+        data_map={
+            cfg["benchmark"]: data_map.get(cfg["benchmark"]),
+            cfg["gold"]["ticker"]: data_map.get(cfg["gold"]["ticker"]),
+            cfg["silver"]["ticker"]: data_map.get(cfg["silver"]["ticker"]),
+        },
+    )
+    report["simple_brief_markdown"] = format_simple_brief(report)
 
     if notify:
         try:
             from notifications.alert_dispatcher import AlertDispatcher
+            mood_lbl = _plain_regime_label(regime["regime"])
             report["notify_result"] = AlertDispatcher().dispatch_opportunity_brief(
-                report["brief_markdown"],
-                title=f"🎯 XERCES Action Plan ({mk}) — {regime['emoji']} {regime['regime']}",
+                report["simple_brief_markdown"],
+                title=f"XERCES Daily Guide ({mk}) — {regime['emoji']} {mood_lbl}",
             )
         except Exception as exc:
             logger.warning("Failed to dispatch opportunity brief: %s", exc)
             report["notify_result"] = {"error": str(exc)}
 
     return report
+
+
+def _plain_regime_label(regime: str) -> str:
+    r = str(regime or "CAUTION").upper()
+    if r == "RISK_ON":
+        return "Healthy & Steady"
+    if r == "RISK_OFF":
+        return "Rough Patch — Play Safe"
+    return "Cautious — Go Slow"
+
+
+def _plain_regime_advice(regime: str) -> str:
+    r = str(regime or "CAUTION").upper()
+    if r == "RISK_ON":
+        return "The overall market is trending nicely upward. You can invest normally across long-term stocks, Gold/Silver, and select short-term ideas."
+    if r == "RISK_OFF":
+        return "The overall market is weak right now. Pause new short-term trades and keep extra money safe in Cash, Gold, and Silver until things calm down."
+    return "The overall market is mixed right now. Stick to half your usual size on new buys and keep a healthy cushion in Gold, Silver, and Cash."
+
+
+def check_open_position_actions(
+    open_positions: Optional[List[Dict]] = None,
+    data_map: Optional[Dict[str, pd.DataFrame]] = None,
+    db_path: Optional[str] = None,
+) -> List[Dict]:
+    """
+    Open-Position Exit & Trailing-Stop Watchdog.
+    Checks open Signal Ledger calls (and any open Trade Journal entries with Exit == 0)
+    and returns calm, plain-English hold/protect/profit-taking nudges.
+    """
+    positions: List[Dict] = []
+    if open_positions is not None:
+        positions = list(open_positions)
+    else:
+        for r in load_signals_db(status="OPEN", limit=200, db_path=db_path):
+            positions.append({
+                "source": "Signal Ledger",
+                "ticker": r.get("ticker", ""),
+                "name": r.get("name") or r.get("ticker", ""),
+                "sleeve": r.get("sleeve", "SWING"),
+                "action": r.get("action", "BUY"),
+                "entry_price": float(r.get("entry_price", 0.0) or 0.0),
+                "stop_loss": float(r.get("stop_loss", 0.0) or 0.0),
+                "target_1": float(r.get("target_1", 0.0) or 0.0),
+                "qty": int(r.get("qty", 1) or 1),
+            })
+        try:
+            from data.database import load_journal_df_db
+            jdf = load_journal_df_db(db_path=db_path)
+            if jdf is not None and not jdf.empty:
+                open_j = jdf[pd.to_numeric(jdf["Exit"], errors="coerce").fillna(0.0) <= 0.0]
+                seen = {p["ticker"].upper() for p in positions}
+                for _, jr in open_j.iterrows():
+                    raw_t = str(jr.get("Ticker", "")).strip().upper()
+                    if not raw_t:
+                        continue
+                    tkr = raw_t if ("." in raw_t or raw_t.startswith("^") or raw_t.endswith("=F")) else f"{raw_t}.NS"
+                    if tkr in seen:
+                        continue
+                    seen.add(tkr)
+                    positions.append({
+                        "source": "My Journal",
+                        "ticker": tkr,
+                        "name": raw_t,
+                        "sleeve": "CORE",
+                        "action": "BUY" if str(jr.get("Side", "LONG")).upper() == "LONG" else "SELL",
+                        "entry_price": float(jr.get("Entry", 0.0) or 0.0),
+                        "stop_loss": 0.0,
+                        "target_1": 0.0,
+                        "qty": int(float(jr.get("Qty", 1) or 1)),
+                    })
+        except Exception:
+            pass
+
+    if not positions:
+        return []
+
+    needed = list({str(p.get("ticker", "")).strip() for p in positions if p.get("ticker")})
+    fetched = dict(data_map or {})
+    missing = [t for t in needed if t not in fetched]
+    if missing:
+        fetched.update(load_batch_ohlcv(missing, period="1y", interval="1d", ttl_seconds=900))
+
+    actions: List[Dict] = []
+    for p in positions:
+        tkr = str(p.get("ticker", "")).strip()
+        raw = fetched.get(tkr)
+        if raw is None or raw.empty or "Close" not in raw.columns:
+            continue
+        df = raw.copy()
+        df["Close"] = pd.to_numeric(df["Close"], errors="coerce")
+        df = df.dropna(subset=["Close"])
+        if df.empty:
+            continue
+        close_s = df["Close"].astype(float)
+        cur_px = float(close_s.iloc[-1])
+        entry_px = float(p.get("entry_price", 0.0) or 0.0)
+        if entry_px <= 0:
+            continue
+        sl = float(p.get("stop_loss", 0.0) or 0.0)
+        t1 = float(p.get("target_1", 0.0) or 0.0)
+        sleeve = str(p.get("sleeve", "SWING")).upper()
+        sma50 = float(close_s.rolling(50).mean().iloc[-1]) if len(close_s) >= 50 else None
+        sma200 = float(close_s.rolling(200).mean().iloc[-1]) if len(close_s) >= 200 else None
+        pnl_pct = ((cur_px - entry_px) / entry_px) * 100.0
+        csym = get_currency_symbol(tkr)
+        new_stop = None
+
+        if sl > 0 and cur_px <= sl:
+            code, badge = "EXIT_STOP_HIT", "🔴"
+            title = "Sell — Safety Price Reached"
+            advice = f"Price fell to {csym}{cur_px:,.2f} (below your safety exit of {csym}{sl:,.2f}). Sell to protect your capital and avoid a bigger loss."
+        elif (t1 > 0 and cur_px >= t1) or pnl_pct >= (25.0 if sleeve in ("CORE", "METALS") else 12.0):
+            code, badge = "TAKE_HALF_PROFIT", "🟢"
+            new_stop = round(entry_px * 1.02, 2)
+            title = "Book Half Profit & Lock Safety"
+            advice = f"Nice gain of {pnl_pct:+.1f}%! Consider selling half to lock in real profit, and raise your safety exit to {csym}{new_stop:,.2f}."
+        elif pnl_pct >= 5.0 and sl < entry_px:
+            code, badge = "MOVE_STOP_UP", "🟡"
+            new_stop = round(entry_px, 2)
+            title = "Move Safety Exit to Cost"
+            advice = f"You are up {pnl_pct:+.1f}%. Raise your safety exit to your buy price ({csym}{entry_px:,.2f}) so this trade can no longer lose money."
+        elif sleeve == "SWING" and sma50 is not None and cur_px < sma50 * 0.97 and pnl_pct < -2.0:
+            code, badge = "EXIT_TREND_BROKEN", "🟠"
+            title = "Consider Exiting — Momentum Weak"
+            advice = f"Down {pnl_pct:.1f}% and trading below its 50-day average ({csym}{sma50:,.2f}). Better to free up money for stronger ideas."
+        elif sleeve in ("CORE", "METALS") and sma200 is not None and cur_px < sma200 * 0.94 and pnl_pct < -8.0:
+            code, badge = "EXIT_TREND_BROKEN", "🟠"
+            title = "Review Holding — Long-Term Trend Weak"
+            advice = f"Down {pnl_pct:.1f}% and well below its 200-day average ({csym}{sma200:,.2f}). Review whether you still want to hold this long-term."
+        else:
+            code, badge = "HOLD_STEADY", "⚪"
+            title = "Hold Steady — No Action Needed"
+            advice = f"Currently {pnl_pct:+.1f}% ({csym}{cur_px:,.2f}). Everything looks normal — no need to touch anything today."
+
+        actions.append({
+            "source": p.get("source", "Ledger"),
+            "ticker": tkr,
+            "name": p.get("name") or tkr,
+            "sleeve": sleeve,
+            "currency": csym,
+            "code": code,
+            "badge": badge,
+            "plain_title": title,
+            "plain_advice": advice,
+            "entry_price": round(entry_px, 2),
+            "current_price": round(cur_px, 2),
+            "pnl_pct": round(pnl_pct, 2),
+            "stop_loss": round(sl, 2) if sl > 0 else None,
+            "suggested_new_stop": new_stop,
+            "qty": int(p.get("qty", 1) or 1),
+        })
+
+    priority = {"EXIT_STOP_HIT": 0, "TAKE_HALF_PROFIT": 1, "EXIT_TREND_BROKEN": 2, "MOVE_STOP_UP": 3, "HOLD_STEADY": 4}
+    actions.sort(key=lambda x: priority.get(x["code"], 9))
+    return actions
+
+
+def run_portfolio_stress_backtest(
+    market: str = "IN",
+    capital: float = 100000.0,
+    period: str = "5y",
+    eq_weight: float = 0.65,
+    gold_weight: float = 0.22,
+    silver_weight: float = 0.13,
+    data_map: Optional[Dict[str, pd.DataFrame]] = None,
+) -> Dict:
+    """
+    Compare a simple Balanced Blend (Equity Index + Gold ETF + Silver ETF, monthly rebalanced)
+    against 100% Equity Benchmark to show long-term growth and worst temporary drop in plain English.
+    """
+    mk = _normalize_market(market)
+    cfg = METALS_CONFIG[mk]
+    csym = cfg["currency"]
+    tickers = [cfg["benchmark"], cfg["gold"]["ticker"], cfg["silver"]["ticker"]]
+    fetched = dict(data_map or {})
+    missing = [t for t in tickers if t not in fetched or fetched.get(t) is None]
+    if missing:
+        fetched.update(load_batch_ohlcv(missing, period=period, interval="1d", ttl_seconds=3600))
+
+    series_map = {}
+    for label, tkr in [("eq", cfg["benchmark"]), ("gold", cfg["gold"]["ticker"]), ("silver", cfg["silver"]["ticker"])]:
+        raw = fetched.get(tkr)
+        if raw is None or raw.empty or "Close" not in raw.columns:
+            continue
+        s = raw.copy()
+        if "Date" in s.columns:
+            s["Date"] = pd.to_datetime(s["Date"], errors="coerce")
+            s = s.dropna(subset=["Date"]).set_index("Date")
+        c = pd.to_numeric(s["Close"], errors="coerce").dropna()
+        if not c.empty:
+            series_map[label] = c
+
+    if "eq" not in series_map or ("gold" not in series_map and "silver" not in series_map):
+        return {
+            "available": False,
+            "plain_summary": "Historical comparison data is temporarily unavailable. Check back once market data loads.",
+        }
+
+    # Align available series cleanly
+    df = pd.DataFrame(series_map).sort_index().ffill().dropna()
+    if len(df) < 30:
+        return {
+            "available": False,
+            "plain_summary": "Not enough overlapping price history yet to run a multi-year comparison.",
+        }
+
+    rets = df.pct_change().fillna(0.0)
+    w_eq = eq_weight
+    w_g = gold_weight if "gold" in rets.columns else 0.0
+    w_s = silver_weight if "silver" in rets.columns else 0.0
+    w_sum = w_eq + w_g + w_s
+    w_eq, w_g, w_s = w_eq / w_sum, w_g / w_sum, w_s / w_sum
+
+    blend_rets = w_eq * rets["eq"]
+    if "gold" in rets.columns:
+        blend_rets = blend_rets + w_g * rets["gold"]
+    if "silver" in rets.columns:
+        blend_rets = blend_rets + w_s * rets["silver"]
+
+    eq_curve = float(capital) * (1.0 + rets["eq"]).cumprod()
+    blend_curve = float(capital) * (1.0 + blend_rets).cumprod()
+    years = max((df.index[-1] - df.index[0]).days / 365.25, 0.25)
+
+    end_blend = float(blend_curve.iloc[-1])
+    end_bench = float(eq_curve.iloc[-1])
+    cagr_blend = ((end_blend / float(capital)) ** (1.0 / years) - 1.0) * 100.0
+    cagr_bench = ((end_bench / float(capital)) ** (1.0 / years) - 1.0) * 100.0
+    dd_blend = abs(float(((blend_curve / blend_curve.cummax()) - 1.0).min()) * 100.0)
+    dd_bench = abs(float(((eq_curve / eq_curve.cummax()) - 1.0).min()) * 100.0)
+    cushion = dd_bench - dd_blend
+
+    drop_note = (
+        f"cushioning the worst drop by {cushion:.1f}%"
+        if cushion > 0.5
+        else "moving closely with the market"
+    )
+    plain_summary = (
+        f"Over the last {years:.1f} years, {csym}{capital:,.0f} in the Balanced Plan "
+        f"({int(round(w_eq*100))}% {cfg['benchmark_name']} + {int(round(w_g*100))}% Gold + {int(round(w_s*100))}% Silver) "
+        f"grew to {csym}{end_blend:,.0f} ({cagr_blend:.1f}%/yr) with a worst temporary drop of -{dd_blend:.1f}% — "
+        f"compared to {csym}{end_bench:,.0f} ({cagr_bench:.1f}%/yr) and -{dd_bench:.1f}% in 100% {cfg['benchmark_name']} "
+        f"({drop_note})."
+    )
+
+    curve_df = pd.DataFrame({
+        "Date": df.index,
+        f"Balanced Plan ({cfg['benchmark_name']} + Gold/Silver)": blend_curve.values,
+        f"100% {cfg['benchmark_name']}": eq_curve.values,
+    })
+
+    return {
+        "available": True,
+        "market": mk,
+        "currency": csym,
+        "years": round(years, 1),
+        "start_capital": float(capital),
+        "end_value_blend": round(end_blend, 2),
+        "end_value_bench": round(end_bench, 2),
+        "cagr_blend": round(cagr_blend, 1),
+        "cagr_bench": round(cagr_bench, 1),
+        "max_dd_blend": round(dd_blend, 1),
+        "max_dd_bench": round(dd_bench, 1),
+        "weights": {"equity_pct": round(w_eq * 100), "gold_pct": round(w_g * 100), "silver_pct": round(w_s * 100)},
+        "plain_summary": plain_summary,
+        "curve_df": curve_df,
+    }
+
+
+def format_simple_brief(report: Dict, max_swing: int = 4) -> str:
+    """
+    Plain-English, jargon-free daily summary suitable for anyone in the family
+    (no ATR, MACD, Sharpe, or Profit Factor jargon — just calm, clear decisions).
+    """
+    reg = report["regime"]
+    alloc = reg["allocation"]
+    csym = report.get("currency", "₹")
+    mood = _plain_regime_label(reg["regime"])
+    advice = _plain_regime_advice(reg["regime"])
+    metals = report["metals"]
+    swings = report.get("swings", [])[:max_swing]
+    core = [c for c in report.get("core", []) if c.get("action") == "ACCUMULATE"][:4]
+    watch = [w for w in report.get("watch_actions", []) if w.get("code") != "HOLD_STEADY"][:5]
+
+    lines = [
+        f"📋 *XERCES DAILY INVESTING GUIDE ({report['market']})*",
+        f"{reg['emoji']} *Market Mood:* {mood}",
+        f"{advice}",
+        "",
+        f"💰 *Recommended Split:* {int(alloc['core_pct']*100)}% Long-Term Stocks · "
+        f"{int(alloc['metals_pct']*100)}% Gold & Silver · "
+        f"{int(alloc['swing_pct']*100)}% Short-Term Ideas · "
+        f"{int(alloc['cash_pct']*100)}% Safe Cash",
+        "",
+    ]
+
+    if watch:
+        lines.append("🔔 *CHECK YOUR CURRENT HOLDINGS*")
+        for w in watch:
+            lines.append(f"• {w['badge']} *{w['name']}* ({w['pnl_pct']:+.1f}%): {w['plain_title']}")
+        lines.append("")
+
+    lines.append("🥇 *GOLD & SILVER (SAFETY & VALUE)*")
+    for m in metals.get("assets", []):
+        verb = "Buy / Add gradually" if m["action"] == "ACCUMULATE" else "Hold what you have"
+        lines.append(
+            f"• *{m['metal'].title()}* (`{m['ticker']}`): {verb} — {csym}{m['price']:,.2f}/share "
+            f"(put ~{m['portfolio_weight_pct']}% ≈ {csym}{m['target_amount']:,.0f}, ~{m['qty']} sh)"
+        )
+    lines.append("")
+
+    lines.append("🏛️ *LONG-TERM PICKS (HOLD 1–10 YEARS)*")
+    if not core:
+        lines.append("• Keep holding your quality leaders; wait for calmer prices before adding.")
+    else:
+        for c in core:
+            lines.append(
+                f"• *{c['name']}* (`{c['ticker']}`): Strong steady performer (+{c['ret_1y']:.1f}% last 1Y) "
+                f"— suggested share {c['weight_pct']}%"
+            )
+    lines.append("")
+
+    lines.append("⚡ *SHORT-TERM IDEAS (1–4 WEEKS)*")
+    if not swings:
+        lines.append("• Nothing worth rushing into today — keeping your money safe is a smart move.")
+    else:
+        for s in swings:
+            lines.append(
+                f"• *BUY {s['name']}* (`{s['ticker']}`) around {csym}{s['price']:,.2f} | "
+                f"Aim for {csym}{s['target_1']:,.2f} | Safety Exit {csym}{s['stop_loss']:,.2f} | "
+                f"Buy ~{s['qty']} sh (worst-case loss {csym}{s['risk_amount']:,.0f})"
+            )
+
+    stress = report.get("stress_test") or {}
+    if stress.get("available"):
+        lines.append("")
+        lines.append(f"🛡️ *Why Gold & Silver Help:* {stress['plain_summary']}")
+
+    lines.append("")
+    lines.append("_Tip: This is research assistance, not SEBI-registered advice. Never risk money you need in the next 6 months._")
+    return "\n".join(lines)
 
 
 def format_opportunity_brief(report: Dict, max_swing: int = 5) -> str:

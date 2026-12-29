@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--market", choices=["IN", "US"], default="IN")
     parser.add_argument("--capital", type=float, default=100000.0)
     parser.add_argument("--risk-pct", type=float, default=1.0)
+    parser.add_argument("--style", choices=["simple", "pro"], default="simple", help="Message style (simple for family/plain English)")
     parser.add_argument("--notify", action="store_true", help="Send Telegram/Discord digest")
     parser.add_argument("--dry-run", action="store_true", help="Do not write to SQLite or notify")
     parser.add_argument("--json", action="store_true", help="Print JSON summary instead of brief text")
@@ -71,16 +72,24 @@ def main(argv: list[str] | None = None) -> int:
         capital=args.capital,
         risk_pct=args.risk_pct,
         log_signals=log_flag,
-        notify=notify_flag,
+        notify=False,
     )
+    brief_text = report.get("simple_brief_markdown") if args.style == "simple" else report.get("brief_markdown")
+    if notify_flag and brief_text:
+        report["notify_result"] = AlertDispatcher().dispatch_opportunity_brief(
+            brief_text,
+            title=f"XERCES Daily Guide ({args.market})" if args.style == "simple" else f"🎯 XERCES Action Plan ({args.market})",
+        )
     if args.json:
         summary = {
             "generated_at": report["generated_at"],
             "market": report["market"],
+            "style": args.style,
             "regime": report["regime"]["regime"],
             "metals": [m["ticker"] for m in report["metals"]["assets"]],
             "swings": [s["ticker"] for s in report["swings"]],
             "core_top": [c["ticker"] for c in report["core"][:5]],
+            "watch_actions": len(report.get("watch_actions", [])),
             "logged_new": report["logged_new"],
             "graded": report["graded"],
             "closed": report["closed"],
@@ -88,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(summary, indent=2))
     else:
-        print(report["brief_markdown"])
+        print(brief_text)
     return 0
 
 

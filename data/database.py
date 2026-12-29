@@ -188,9 +188,11 @@ def _set_meta(key: str, value: str, db_path: Optional[Path | str] = None):
     finally:
         conn.close()
 
-# ── Credentials & Notifications ─────────────────────────────────────────────
+# ── Credentials & Notifications (Fernet-encrypted at rest when available) ───
 def save_broker_credentials(broker_name: str, creds_dict: dict | str, db_path: Optional[Path | str] = None):
-    """Save or update broker credentials in SQLite."""
+    """Save or update broker credentials in SQLite (encrypted at rest)."""
+    from utils.security import encrypt_secret
+    target = Path(db_path) if db_path is not None else DB_PATH
     conn = _connect(db_path)
     try:
         cursor = conn.cursor()
@@ -200,16 +202,19 @@ def save_broker_credentials(broker_name: str, creds_dict: dict | str, db_path: O
             payload = creds_dict
         else:
             payload = "{}"
+        encrypted_payload = encrypt_secret(payload, key_dir=target.parent)
         cursor.execute(
             "INSERT OR REPLACE INTO broker_credentials (broker_name, credentials_json) VALUES (?, ?)",
-            (broker_name, payload)
+            (broker_name, encrypted_payload)
         )
         conn.commit()
     finally:
         conn.close()
 
 def load_broker_credentials(broker_name: str, db_path: Optional[Path | str] = None) -> dict:
-    """Load broker credentials from SQLite as a dictionary."""
+    """Load broker credentials from SQLite as a dictionary (decrypts transparently)."""
+    from utils.security import decrypt_secret
+    target = Path(db_path) if db_path is not None else DB_PATH
     conn = _connect(db_path)
     try:
         cursor = conn.cursor()
@@ -222,7 +227,10 @@ def load_broker_credentials(broker_name: str, db_path: Optional[Path | str] = No
             val = row[0]
             if isinstance(val, dict):
                 return val
-            parsed = json.loads(val)
+            plain = decrypt_secret(str(val), key_dir=target.parent)
+            if not plain:
+                return {}
+            parsed = json.loads(plain)
             if isinstance(parsed, str):
                 parsed = json.loads(parsed)
             return parsed if isinstance(parsed, dict) else {}
