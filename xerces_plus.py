@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
-import yfinance as yf
+from data.loader import load_batch_ohlcv, load_intraday as _loader_load_intraday
 
 # ── Persistent storage (consolidated onto SQLite via data.storage) ──────────
 from data.storage import (
@@ -328,34 +328,21 @@ def ai_trade_thesis(context: dict, model: str = "auto") -> str:
 # ──────────────────────────────────────────────────────────────────────────
 @st.cache_data(ttl=1800, show_spinner=False)
 def compute_sector_performance(sectors_dict: dict, max_per_sector: int = 6) -> pd.DataFrame:
-    """Compute avg 1-day return per sector from a sample of stocks."""
+    """Compute avg 1-day return per sector from a sample of stocks (SWR cached)."""
     rows = []
     for sector, stocks in sectors_dict.items():
         tickers = [f"{s}.NS" for _, s in stocks[:max_per_sector]]
         try:
-            df = yf.download(tickers, period="5d", interval="1d",
-                             auto_adjust=True, progress=False, timeout=15,
-                             group_by="ticker", threads=True)
-            if df is None or df.empty:
-                continue
+            batch = load_batch_ohlcv(tickers, period="5d", interval="1d", ttl_seconds=1800, timeout=15)
             perf = []
             for t in tickers:
-                try:
-                    if isinstance(df.columns, pd.MultiIndex):
-                        if t in df.columns.get_level_values(0):
-                            sub = df[t]
-                        elif t in df.columns.get_level_values(1):
-                            sub = df.xs(t, axis=1, level=1)
-                        else:
-                            continue
-                    else:
-                        sub = df
-                    cl = sub["Close"].dropna()
-                    if len(cl) >= 2:
-                        chg = (float(cl.iloc[-1]) - float(cl.iloc[-2])) / float(cl.iloc[-2]) * 100
-                        perf.append(chg)
-                except Exception:
+                sub = batch.get(t)
+                if sub is None or sub.empty or "Close" not in sub.columns:
                     continue
+                cl = sub["Close"].dropna()
+                if len(cl) >= 2:
+                    chg = (float(cl.iloc[-1]) - float(cl.iloc[-2])) / float(cl.iloc[-2]) * 100
+                    perf.append(chg)
             if perf:
                 rows.append({"Sector": sector, "Avg 1D %": round(float(np.mean(perf)), 2),
                              "Best %": round(float(np.max(perf)), 2),
@@ -370,27 +357,20 @@ def compute_sector_performance(sectors_dict: dict, max_per_sector: int = 6) -> p
 # ──────────────────────────────────────────────────────────────────────────
 @st.cache_data(ttl=900, show_spinner=False)
 def compare_stocks(tickers: list, period: str = "1y") -> tuple:
-    """Returns (normalized_df, correlation_matrix, stats_df)"""
+    """Returns (normalized_df, correlation_matrix, stats_df) using SWR batch loader."""
     if not tickers or len(tickers) < 2:
         return None, None, None
     try:
-        df = yf.download(tickers, period=period, interval="1d",
-                         auto_adjust=True, progress=False, timeout=15,
-                         group_by="ticker", threads=True)
-        if df is None or df.empty:
-            return None, None, None
+        batch = load_batch_ohlcv(tickers, period=period, interval="1d", ttl_seconds=900, timeout=15)
         close = {}
         for t in tickers:
-            try:
-                if isinstance(df.columns, pd.MultiIndex):
-                    if t in df.columns.get_level_values(0):
-                        close[t] = df[t]["Close"].dropna()
-                    elif t in df.columns.get_level_values(1):
-                        close[t] = df.xs(t, axis=1, level=1)["Close"].dropna()
-                else:
-                    close[t] = df["Close"].dropna()
-            except Exception:
+            sub = batch.get(t)
+            if sub is None or sub.empty or "Close" not in sub.columns:
                 continue
+            s = sub.copy()
+            if "Date" in s.columns:
+                s = s.set_index("Date")
+            close[t] = s["Close"].dropna()
         if len(close) < 2:
             return None, None, None
         close_df = pd.DataFrame(close).dropna()
@@ -413,20 +393,9 @@ def compare_stocks(tickers: list, period: str = "1y") -> tuple:
 # ──────────────────────────────────────────────────────────────────────────
 # 7. INTRADAY 5-min chart
 # ──────────────────────────────────────────────────────────────────────────
-@st.cache_data(ttl=300, show_spinner=False)
 def load_intraday(ticker: str, interval: str = "5m", period: str = "5d"):
-    try:
-        df = yf.download(ticker, period=period, interval=interval,
-                         auto_adjust=True, progress=False, timeout=10)
-        if df is None or df.empty:
-            return None
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        df = df.reset_index()
-        df.columns = [str(c).strip() for c in df.columns]
-        return df
-    except Exception:
-        return None
+    """Delegate intraday fetch to unified SWR loader in data.loader."""
+    return _loader_load_intraday(ticker, interval=interval, period=period)
 
 # ──────────────────────────────────────────────────────────────────────────
 # 8. PDF REPORT

@@ -207,6 +207,40 @@ def load_notification_config(db_path: Optional[Path | str] = None) -> dict:
     """Load saved notification configuration from SQLite."""
     return load_broker_credentials("notification_webhooks", db_path=db_path)
 
+# ── Auto-Trading Daemon State Persistence ───────────────────────────────────
+def save_daemon_state(
+    config_dict: Optional[dict] = None,
+    events_list: Optional[list] = None,
+    db_path: Optional[Path | str] = None,
+):
+    """Persist auto-trading daemon config and recent event log in SQLite app_meta."""
+    if config_dict is not None:
+        _set_meta("daemon_config", json.dumps(config_dict), db_path=db_path)
+    if events_list is not None:
+        _set_meta("daemon_events", json.dumps(events_list[-100:]), db_path=db_path)
+
+def load_daemon_state(db_path: Optional[Path | str] = None) -> dict:
+    """Load persisted auto-trading daemon config and recent events from SQLite."""
+    cfg_raw = _get_meta("daemon_config", db_path=db_path)
+    ev_raw = _get_meta("daemon_events", db_path=db_path)
+    cfg = {}
+    events = []
+    if cfg_raw:
+        try:
+            parsed = json.loads(cfg_raw)
+            if isinstance(parsed, dict):
+                cfg = parsed
+        except Exception:
+            cfg = {}
+    if ev_raw:
+        try:
+            parsed = json.loads(ev_raw)
+            if isinstance(parsed, list):
+                events = parsed
+        except Exception:
+            events = []
+    return {"config": cfg, "events": events}
+
 # ── Watchlist CRUD ──────────────────────────────────────────────────────────
 def load_watchlist_db(db_path: Optional[Path | str] = None) -> list[dict]:
     """Load all watchlist rows as list of dicts matching legacy JSON format."""

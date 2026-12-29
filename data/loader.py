@@ -501,6 +501,24 @@ def get_swr_cache_status(cache_key: str | None = None) -> dict:
             return dict(_SWR_META.get(cache_key, {"source": "unknown", "ts": None, "stale": False}))
         return {k: dict(v) for k, v in _SWR_META.items()}
 
+def get_swr_cache_stats() -> dict:
+    """Return aggregate SWR cache stats (memory, disk, live, fresh, stale, miss)."""
+    with _SWR_LOCK:
+        mem_entries = len(_SWR_MEM_CACHE)
+        sources = [v.get("source") for v in _SWR_META.values()]
+    try:
+        disk_entries = len(list(_resolve_cache_dir().glob("*.json")))
+    except Exception:
+        disk_entries = 0
+    return {
+        "mem_entries": mem_entries,
+        "disk_entries": disk_entries,
+        "live": sources.count("live"),
+        "fresh_cache": sources.count("fresh_cache"),
+        "stale_cache": sources.count("stale_cache"),
+        "miss": sources.count("miss"),
+    }
+
 def clear_swr_cache(remove_disk: bool = True):
     """Clear in-memory (and optionally on-disk) SWR cache entries."""
     with _SWR_LOCK:
@@ -920,3 +938,113 @@ def load_intraday(ticker: str, interval: str = "5m", period: str = "5d") -> pd.D
         is_df=True,
         max_retries=1,
     )
+
+def _extract_ticker_from_batch(batch_df: pd.DataFrame, ticker: str, single: bool = False) -> pd.DataFrame | None:
+    """Extract a normalized single-ticker OHLCV DataFrame from a yf.download batch frame."""
+    if batch_df is None or batch_df.empty:
+        return None
+    sub = None
+    if isinstance(batch_df.columns, pd.MultiIndex):
+        lvl0 = batch_df.columns.get_level_values(0)
+        lvl1 = batch_df.columns.get_level_values(1)
+        if ticker in lvl0:
+            sub = batch_df[ticker].copy()
+        elif ticker in lvl1:
+            sub = batch_df.xs(ticker, axis=1, level=1).copy()
+        elif single:
+            sub = batch_df.copy()
+            sub.columns = batch_df.columns.get_level_values(0)
+    elif single:
+        sub = batch_df.copy()
+    if sub is None or sub.empty:
+        return None
+    sub = sub.reset_index()
+    sub.columns = [str(c).strip() for c in sub.columns]
+    for col in ["Open", "High", "Low", "Close", "Volume"]:
+        if col in sub.columns:
+            sub[col] = pd.to_numeric(sub[col], errors="coerce")
+    if "Close" not in sub.columns:
+        return None
+    sub = sub.dropna(subset=["Close"])
+    return sub if not sub.empty else None
+
+def load_batch_ohlcv(
+    tickers: list[str] | tuple[str, ...],
+    period: str = "1y",
+    interval: str = "1d",
+    ttl_seconds: float = 900.0,
+    timeout: int = 20,
+) -> dict[str, pd.DataFrame]:
+    """
+    Batch-download OHLCV DataFrames with per-ticker SWR caching.
+    Fresh hits skip the network; failed or rate-limited tickers fall back to stale cache.
+    """
+    clean_tickers: list[str] = []
+    seen = set()
+    for t in tickers or []:
+        s = str(t).strip()
+        if s and s.upper() not in seen:
+            seen.add(s.upper())
+            clean_tickers.append(s)
+    if not clean_tickers:
+        return {}
+
+    now = time.time()
+    results: dict[str, pd.DataFrame] = {}
+    stale_candidates: dict[str, tuple[pd.DataFrame, float | None]] = {}
+    to_fetch: list[str] = []
+
+    for t in clean_tickers:
+        ckey = f"batch:{t.upper()}:{period}:{interval}"
+        cached_val, cached_ts = _read_swr_cache(ckey, is_df=True)
+        if cached_val is not None and cached_ts is not None and (now - cached_ts) < ttl_seconds:
+            with _SWR_LOCK:
+                _SWR_META[ckey] = {"source": "fresh_cache", "ts": cached_ts, "stale": False}
+            results[t] = cached_val
+        else:
+            if cached_val is not None:
+                stale_candidates[t] = (cached_val, cached_ts)
+            to_fetch.append(t)
+
+    if to_fetch:
+        batch_df = None
+        last_err = None
+        try:
+            batch_df = yf.download(
+                to_fetch,
+                period=period,
+                interval=interval,
+                auto_adjust=True,
+                progress=False,
+                timeout=timeout,
+                group_by="ticker",
+                threads=True,
+            )
+        except Exception as exc:
+            last_err = exc
+
+        single = len(to_fetch) == 1
+        fetch_ts = time.time()
+        for t in to_fetch:
+            ckey = f"batch:{t.upper()}:{period}:{interval}"
+            sub = _extract_ticker_from_batch(batch_df, t, single=single) if batch_df is not None else None
+            if sub is not None and not sub.empty:
+                _write_swr_cache(ckey, sub, is_df=True, ts=fetch_ts)
+                with _SWR_LOCK:
+                    _SWR_META[ckey] = {"source": "live", "ts": fetch_ts, "stale": False}
+                results[t] = sub
+            elif t in stale_candidates:
+                stale_df, stale_ts = stale_candidates[t]
+                logger.warning(
+                    "Batch fetch failed for %s (%s); serving stale cached data.",
+                    ckey,
+                    last_err or "empty response",
+                )
+                with _SWR_LOCK:
+                    _SWR_META[ckey] = {"source": "stale_cache", "ts": stale_ts, "stale": True}
+                results[t] = stale_df
+            else:
+                with _SWR_LOCK:
+                    _SWR_META[ckey] = {"source": "miss", "ts": None, "stale": False}
+
+    return results

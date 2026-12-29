@@ -1,29 +1,29 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-import yfinance as yf
 import plotly.graph_objects as go
 from statsmodels.tsa.arima.model import ARIMA
 import forecast_engine as fe
 from analytics.indicators import add_indicators, get_signal, get_signal_strength
-from data.loader import ALL_STOCKS, SECTORS, resolve_ticker, get_sector_peers
+from data.loader import ALL_STOCKS, SECTORS, resolve_ticker, get_sector_peers, load_batch_ohlcv
 from forecast_engine import run_holt_winters
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _get_portfolio_returns_data(tickers: tuple[str, ...]) -> pd.DataFrame:
-    """Cached downloader for multi-asset return matrix."""
+    """Cached downloader for multi-asset return matrix backed by SWR batch loader."""
     try:
-        dp = yf.download(list(tickers), period="2y", interval="1d", auto_adjust=True, progress=False)
-        if dp is not None and not dp.empty:
-            if isinstance(dp.columns, pd.MultiIndex):
-                lvls = dp.columns.get_level_values(0).unique().tolist()
-                if "Close" in lvls:
-                    close_df = dp["Close"]
-                else:
-                    close_df = dp.xs("Close", axis=1, level=1)
-            else:
-                close_df = dp[["Close"]] if "Close" in dp.columns else dp
-            return close_df.pct_change().dropna()
+        batch = load_batch_ohlcv(list(tickers), period="2y", interval="1d", ttl_seconds=3600)
+        close_map = {}
+        for t in tickers:
+            sub = batch.get(t)
+            if sub is None or sub.empty or "Close" not in sub.columns:
+                continue
+            s = sub.copy()
+            if "Date" in s.columns:
+                s = s.set_index("Date")
+            close_map[t] = s["Close"].dropna()
+        if close_map:
+            return pd.DataFrame(close_map).pct_change().dropna()
     except Exception:
         pass
     return pd.DataFrame()

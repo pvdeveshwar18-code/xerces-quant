@@ -6,14 +6,12 @@ Supports Telegram Bot alerts, Discord Webhooks, and Watchlist Entry Point Hit no
 import requests
 import json
 import pandas as pd
-from data.loader import load_ohlcv, resolve_ticker
+from data.loader import load_ohlcv, resolve_ticker, get_currency_symbol
 from analytics.indicators import add_indicators
 from engine.decision_engine import evaluate_stock
 
 def _get_currency_symbol(ticker: str) -> str:
-    if ticker.endswith(".NS") or ticker.endswith(".BO") or not any(x in ticker for x in ["^", "=F"]):
-        return "₹"
-    return "$"
+    return get_currency_symbol(ticker)
 
 class AlertDispatcher:
     def __init__(self, telegram_bot_token: str = "", telegram_chat_id: str = "", discord_webhook_url: str = ""):
@@ -100,6 +98,41 @@ class AlertDispatcher:
             title=f"🔔 ALERT TRIGGERED — {name}",
             description=f"{kind} breached condition `{op} {val}` with current value `{curr:.2f}`.",
             color=16753920
+        )
+        return t_ok or d_ok
+
+    def dispatch_strategy_signal(self, event_dict: dict) -> bool:
+        """Dispatch an auto-trading daemon strategy execution event to Telegram/Discord."""
+        ticker = str(event_dict.get("ticker", "N/A"))
+        action = str(event_dict.get("action", "HOLD")).upper()
+        strength = int(event_dict.get("strength", 0) or 0)
+        price = float(event_dict.get("price", 0.0) or 0.0)
+        sl = event_dict.get("stop_loss")
+        tp = event_dict.get("take_profit")
+        order_id = event_dict.get("order_id", "-")
+        paper = bool(event_dict.get("paper_mode", True))
+        mode_lbl = "PAPER" if paper else "LIVE"
+        csym = _get_currency_symbol(ticker)
+        rationale = str(event_dict.get("rationale", "") or "")
+
+        sl_txt = f"{csym}{float(sl):,.2f}" if sl is not None else "N/A"
+        tp_txt = f"{csym}{float(tp):,.2f}" if tp is not None else "N/A"
+
+        msg = (
+            f"🤖 *XERCES AUTO-TRADER ({mode_lbl})*\n\n"
+            f"• *Action*: {action} `{ticker}` (Strength: {strength}/100)\n"
+            f"• *Entry*: {csym}{price:,.2f} | *SL*: {sl_txt} | *TP*: {tp_txt}\n"
+            f"• *Order ID*: `{order_id}`\n"
+        )
+        if rationale:
+            msg += f"• *Rationale*: {rationale}\n"
+
+        color = 65280 if action == "BUY" else (16724821 if action == "SELL" else 16763904)
+        t_ok = self.send_telegram_alert(msg)
+        d_ok = self.send_discord_alert(
+            title=f"🤖 Auto-Trader {mode_lbl}: {action} {ticker}",
+            description=f"Entry {csym}{price:,.2f} | SL {sl_txt} | TP {tp_txt} | Strength {strength}/100 | Order `{order_id}`",
+            color=color,
         )
         return t_ok or d_ok
 

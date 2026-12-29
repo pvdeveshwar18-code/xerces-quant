@@ -380,7 +380,8 @@ with st.sidebar:
                             transaction_type="BUY",
                             quantity=10,
                             price=hit["raw_current_price"],
-                            order_type="MKT"
+                            order_type="MKT",
+                            paper_mode=True,
                         )
                         st.success(f"✅ Paper order placed! ID: {p_res.get('order_id')}")
                 with c_hit2:
@@ -455,6 +456,20 @@ with st.sidebar:
     if _fired and st.button("🧹 Clear triggered", use_container_width=True, key="al_clr"):
         xp.save_alerts([a for a in _alerts if not a.get("triggered")]); st.rerun()
     st.markdown("---")
+    with st.expander("⚙️ System Status (Cache & Daemon)", expanded=False):
+        from data.loader import get_swr_cache_stats, clear_swr_cache
+        from analytics.strategy_bot import get_auto_trader
+        _cstats = get_swr_cache_stats()
+        _dstat = get_auto_trader().get_status()
+        _d_badge = "🟢 RUNNING" if _dstat["running"] else "⚪ STOPPED"
+        st.caption(f"Daemon: **{_d_badge}** ({_dstat['total_orders']} orders)")
+        st.caption(
+            f"SWR Cache: {_cstats['mem_entries']} mem · {_cstats['disk_entries']} disk · "
+            f"{_cstats['fresh_cache']} hits · {_cstats['stale_cache']} stale"
+        )
+        if st.button("🗑️ Clear SWR Cache", use_container_width=True, key="sidebar_clr_swr_btn"):
+            clear_swr_cache(remove_disk=True)
+            st.success("SWR cache cleared.")
     st.caption("⚠️ Not SEBI registered. Statistical analysis only. Not financial advice. Data: Yahoo Finance.")
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -697,7 +712,7 @@ elif active_tab == "🔮 FORECAST":
 elif active_tab == "📈 BACKTEST":
     render_backtest_tab(
         df=df, selected_name=selected_name, backtest_strategy=backtest_strategy,
-        ensure_backtest_func=_ensure_backtest
+        ensure_backtest_func=_ensure_backtest, selected_ticker=selected_ticker,
     )
 
 elif active_tab == "📡 SCANNER":

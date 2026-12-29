@@ -12,6 +12,7 @@ import streamlit as st
 import time
 
 SUPPORTED_BROKERS = [
+    "Paper Simulator",
     "Kotak Neo (NSE/BSE)",
     "Zerodha Kite Connect",
     "Angel One SmartAPI",
@@ -102,8 +103,11 @@ def execute_order(
     All executions are safely audited to SQLite and session state.
     """
     creds = _resolve_broker_credentials(broker_name, credentials)
-    # Use explicit override if provided (safe for background daemon threads)
-    if paper_mode is None:
+    # Use explicit override if provided (safe for background daemon threads),
+    # and always enforce paper mode when targeting Paper Simulator.
+    if "paper" in str(broker_name or "").lower():
+        paper_mode = True
+    elif paper_mode is None:
         paper_mode = st.session_state.get("paper_mode", st.session_state.get("config", {}).get("PAPER_MODE", True))
 
     if paper_mode:

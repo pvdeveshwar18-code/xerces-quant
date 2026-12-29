@@ -1,6 +1,6 @@
 import streamlit as st
 import pandas as pd
-import yfinance as yf
+from data.loader import load_batch_ohlcv
 from analytics.indicators import add_indicators, get_signal, get_signal_strength
 
 def render_scanner_tab(SECTORS: dict, allocated_capital: float, risk_per_trade: float, risk_reward: float):
@@ -29,32 +29,20 @@ def render_scanner_tab(SECTORS: dict, allocated_capital: float, risk_per_trade: 
 
             try:
                 tickers_list = [t for _, t in pool]
-                prog.progress(0.1, text=f"Fetching {len(tickers_list)} stocks in one batch...")
+                prog.progress(0.1, text=f"Fetching {len(tickers_list)} stocks with SWR cache...")
 
-                batch_df = yf.download(
+                batch_map = load_batch_ohlcv(
                     tickers_list, period="1y", interval="1d",
-                    auto_adjust=True, progress=False,
-                    timeout=30, group_by="ticker", threads=True
+                    ttl_seconds=900, timeout=30
                 )
                 prog.progress(0.5, text="Computing indicators for each stock...")
 
                 for idx, (name, ticker_s) in enumerate(pool):
                     try:
-                        if isinstance(batch_df.columns, pd.MultiIndex):
-                            if ticker_s in batch_df.columns.get_level_values(0):
-                                sd = batch_df[ticker_s].copy()
-                            elif ticker_s in batch_df.columns.get_level_values(1):
-                                sd = batch_df.xs(ticker_s, axis=1, level=1).copy()
-                            else:
-                                continue
-                        else:
-                            sd = batch_df.copy()
-
+                        sd = batch_map.get(ticker_s)
                         if sd is None or sd.empty or len(sd) < 60:
                             continue
-
-                        sd = sd.reset_index()
-                        sd.columns = [str(c).strip() for c in sd.columns]
+                        sd = sd.copy()
                         for col in ["Open","High","Low","Close","Volume"]:
                             if col in sd.columns:
                                 sd[col] = pd.to_numeric(sd[col], errors="coerce")
@@ -167,12 +155,13 @@ def render_scanner_tab(SECTORS: dict, allocated_capital: float, risk_per_trade: 
                             t_sym = f"{row['Ticker']}.NS"
                             t_qty = max(1, int(row.get("Qty", 10)))
                             execute_order(
-                                broker_name="Kotak Neo (NSE/BSE)",
+                                broker_name="Paper Simulator",
                                 symbol=t_sym,
                                 transaction_type="BUY",
                                 quantity=t_qty,
                                 price=0.0,
-                                order_type="MKT"
+                                order_type="MKT",
+                                paper_mode=True,
                             )
                             executed_count += 1
                         st.success(f"✅ Successfully deployed {executed_count} simulated paper positions into audit log & history!")

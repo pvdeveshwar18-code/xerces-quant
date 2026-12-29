@@ -14,7 +14,16 @@ import data.loader as loader
 import data.database as db
 import data.storage as storage
 import xerces_plus as xp
-from analytics.strategy_bot import AutoTradingDaemon, get_auto_trader, is_indian_market_open
+from analytics.strategy_bot import (
+    AutoTradingDaemon,
+    evaluate_live_strategy_signal,
+    get_auto_trader,
+    is_indian_market_open,
+    is_market_open_for_ticker,
+    is_us_market_open,
+)
+from brokers.executor import execute_order, SUPPORTED_BROKERS
+from notifications.alert_dispatcher import AlertDispatcher, _get_currency_symbol
 from engine.portfolio_exit import generate_exit_strategy
 from engine.screener import scan_stock_suggestions
 
@@ -292,6 +301,146 @@ class TestAutoTradingDaemon(unittest.TestCase):
 
     def test_get_auto_trader_singleton(self):
         self.assertIs(get_auto_trader(), get_auto_trader())
+
+    def test_batch_ohlcv_swr_fresh_and_stale_fallback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(os.environ, {"XERCES_CACHE_DIR": tmpdir}):
+                loader.clear_swr_cache(remove_disk=True)
+                sample = _sample_ohlcv(20)
+                idx_df = sample.set_index("Date")
+                batch_frame = pd.concat({"TCS.NS": idx_df, "INFY.NS": idx_df}, axis=1)
+
+                with patch("data.loader.yf.download", return_value=batch_frame) as mock_dl:
+                    res1 = loader.load_batch_ohlcv(["TCS.NS", "INFY.NS"], period="1y", ttl_seconds=60)
+                    self.assertEqual(mock_dl.call_count, 1)
+                    self.assertIn("TCS.NS", res1)
+                    self.assertIn("INFY.NS", res1)
+
+                    # Second call hits fresh SWR cache (no network call)
+                    res2 = loader.load_batch_ohlcv(["TCS.NS", "INFY.NS"], period="1y", ttl_seconds=60)
+                    self.assertEqual(mock_dl.call_count, 1)
+                    self.assertEqual(len(res2["TCS.NS"]), 20)
+
+                # Clear memory cache, expire TTL, fail download -> serves stale disk cache
+                loader.clear_swr_cache(remove_disk=False)
+                with patch("data.loader.yf.download", side_effect=RuntimeError("429 rate limited")):
+                    res3 = loader.load_batch_ohlcv(["TCS.NS"], period="1y", ttl_seconds=-1)
+                self.assertIn("TCS.NS", res3)
+                self.assertEqual(loader.get_swr_cache_status("batch:TCS.NS:1y:1d")["source"], "stale_cache")
+                stats = loader.get_swr_cache_stats()
+                self.assertGreaterEqual(stats["stale_cache"], 1)
+                loader.clear_swr_cache(remove_disk=True)
+
+    def test_paper_simulator_forces_paper_mode(self):
+        self.assertIn("Paper Simulator", SUPPORTED_BROKERS)
+        with patch("brokers.executor.db.add_audit_entry"):
+            res = execute_order(
+                broker_name="Paper Simulator",
+                symbol="TCS.NS",
+                transaction_type="BUY",
+                quantity=5,
+                price=3800.0,
+                paper_mode=False,
+            )
+        self.assertTrue(res["paper_mode"])
+        self.assertTrue(str(res["order_id"]).startswith("SIM_"))
+
+    def test_failed_order_does_not_trigger_cooldown_or_count(self):
+        bull_df = _sample_bullish_indicator_df()
+        calls = {"n": 0}
+        notified = []
+
+        def flaky_exec(**kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"status": "REJECTED", "order_id": "-", "message": "Insufficient margin"}
+            return {"status": "COMPLETE", "order_id": f"OK_{calls['n']}"}
+
+        daemon = AutoTradingDaemon(
+            watchlist=["TCS.NS"],
+            cooldown_seconds=3600,
+            market_hours_only=False,
+            data_fetcher=lambda t: bull_df,
+            order_executor=flaky_exec,
+            on_signal=notified.append,
+        )
+        r1 = daemon.run_once()
+        self.assertEqual(r1[0]["status"], "REJECTED")
+        self.assertEqual(daemon.get_status()["total_orders"], 0)
+        self.assertEqual(len(notified), 0)
+
+        # Retry immediately: must NOT be blocked by cooldown
+        r2 = daemon.run_once()
+        self.assertEqual(r2[0]["status"], "COMPLETE")
+        self.assertEqual(daemon.get_status()["total_orders"], 1)
+        self.assertEqual(len(notified), 1)
+
+    def test_market_hours_per_ticker_and_currency_formatting(self):
+        # Monday 15:00 UTC = 20:30 IST (NSE closed) = 10:00 EST (US open)
+        mon_utc = datetime.datetime(2026, 12, 21, 15, 0, tzinfo=datetime.timezone.utc)
+        self.assertFalse(is_market_open_for_ticker("RELIANCE.NS", now_dt=mon_utc))
+        self.assertTrue(is_market_open_for_ticker("AAPL", now_dt=mon_utc))
+        self.assertTrue(is_us_market_open(now_dt=mon_utc))
+
+        bull_df = _sample_bullish_indicator_df()
+        sig_us = evaluate_live_strategy_signal(bull_df, ticker="AAPL")
+        self.assertIn("$", sig_us["rationale"])
+        sig_in = evaluate_live_strategy_signal(bull_df, ticker="RELIANCE.NS")
+        self.assertIn("₹", sig_in["rationale"])
+
+    def test_daemon_sqlite_persistence_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "daemon.db")
+            db.init_db(db_path=db_path)
+            bull_df = _sample_bullish_indicator_df()
+
+            d1 = AutoTradingDaemon(
+                watchlist=["INFY.NS"],
+                quantity=7,
+                market_hours_only=False,
+                data_fetcher=lambda t: bull_df,
+                order_executor=lambda **kw: {"status": "COMPLETE", "order_id": "P_1"},
+                persist=True,
+                db_path=db_path,
+            )
+            d1.configure(watchlist=["INFY.NS", "TCS.NS"], min_strength=65)
+            d1.run_once()
+
+            d2 = AutoTradingDaemon(persist=True, db_path=db_path)
+            st2 = d2.get_status()
+            self.assertEqual(st2["config"]["watchlist"], ["INFY.NS", "TCS.NS"])
+            self.assertEqual(st2["config"]["min_strength"], 65)
+            self.assertGreaterEqual(len(st2["recent_events"]), 1)
+
+            d2.clear_events()
+            d3 = AutoTradingDaemon(persist=True, db_path=db_path)
+            self.assertEqual(d3.get_status()["recent_events"], [])
+
+    def test_alert_dispatcher_currency_and_strategy_signal(self):
+        self.assertEqual(_get_currency_symbol("AAPL"), "$")
+        self.assertEqual(_get_currency_symbol("RELIANCE.NS"), "₹")
+        disp = AlertDispatcher(telegram_bot_token="T", telegram_chat_id="C", discord_webhook_url="https://example.com")
+        with patch.object(disp, "send_telegram_alert", return_value=True) as m_tg, \
+             patch.object(disp, "send_discord_alert", return_value=True) as m_dc:
+            ok = disp.dispatch_strategy_signal({
+                "ticker": "AAPL", "action": "BUY", "strength": 80,
+                "price": 225.0, "stop_loss": 218.0, "take_profit": 239.0,
+                "order_id": "SIM_1", "paper_mode": True,
+            })
+        self.assertTrue(ok)
+        self.assertIn("$225.00", m_tg.call_args[0][0])
+        self.assertIn("AAPL", m_dc.call_args.kwargs["title"])
+
+    def test_xerces_plus_delegates_batch_and_intraday_to_loader(self):
+        sample = _sample_ohlcv(10)
+        with patch("xerces_plus.load_batch_ohlcv", return_value={"A.NS": sample, "B.NS": sample}) as m_batch:
+            perf = xp.compute_sector_performance.__wrapped__({"IT": [("A", "A"), ("B", "B")]})
+            self.assertTrue(m_batch.called)
+            self.assertEqual(len(perf), 1)
+        with patch("xerces_plus._loader_load_intraday", return_value=sample) as m_intra:
+            out = xp.load_intraday("TCS.NS")
+            m_intra.assert_called_once()
+            self.assertEqual(len(out), 10)
 
 
 if __name__ == "__main__":

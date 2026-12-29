@@ -22,6 +22,7 @@ def evaluate_live_strategy_signal(
     strategy_name: str = "Pullback EMA",
     atr_multiple_sl: float = 1.5,
     risk_reward: float = 2.0,
+    ticker: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates current bar strategy signals and generates execution parameters.
@@ -38,8 +39,10 @@ def evaluate_live_strategy_signal(
             "risk_reward": risk_reward,
         }
 
+    from data.loader import get_currency_symbol
+    csym = get_currency_symbol(ticker) if ticker else "₹"
+
     last = df.iloc[-1]
-    prev = df.iloc[-2]
     close = float(last["Close"])
     atr = float(last["ATR_14"]) if "ATR_14" in last and pd.notna(last["ATR_14"]) else (close * 0.02)
     rsi = float(last["RSI_14"]) if "RSI_14" in last and pd.notna(last["RSI_14"]) else 50.0
@@ -59,7 +62,7 @@ def evaluate_live_strategy_signal(
         if close >= sma20 and sma20 > sma50 and rsi < 65 and rsi > 40:
             action = "BUY"
             strength = int(min(95, 60 + (65 - rsi) * 1.2))
-            rationale = f"Bullish EMA pullback confirmed: Price (₹{close:,.2f}) holding above SMA20 with RSI at {rsi:.1f}."
+            rationale = f"Bullish EMA pullback confirmed: Price ({csym}{close:,.2f}) holding above SMA20 with RSI at {rsi:.1f}."
         elif close < sma20 and sma20 < sma50 and rsi > 35 and rsi < 60:
             action = "SELL"
             strength = int(min(95, 60 + (rsi - 35) * 1.2))
@@ -157,6 +160,41 @@ def is_indian_market_open(now_dt: Optional[datetime.datetime] = None) -> bool:
     return datetime.time(9, 15) <= cur_t <= datetime.time(15, 30)
 
 
+def is_us_market_open(now_dt: Optional[datetime.datetime] = None) -> bool:
+    """Return True if US cash equities session is approximately open (Mon-Fri 09:30-16:00 ET)."""
+    try:
+        from zoneinfo import ZoneInfo
+        et_tz = ZoneInfo("America/New_York")
+    except Exception:
+        et_tz = datetime.timezone(datetime.timedelta(hours=-5))
+    now_et = (now_dt or datetime.datetime.now(datetime.timezone.utc)).astimezone(et_tz)
+    if now_et.weekday() >= 5:
+        return False
+    cur_t = now_et.time()
+    return datetime.time(9, 30) <= cur_t <= datetime.time(16, 0)
+
+
+def is_market_open_for_ticker(ticker: str, now_dt: Optional[datetime.datetime] = None) -> bool:
+    """Check whether the primary exchange for a ticker is currently open."""
+    t = str(ticker or "").strip().upper()
+    if t.endswith("=F"):
+        # Global futures trade nearly 24x5 (closed Sat/Sun)
+        ref = (now_dt or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+        return ref.weekday() < 5
+    if t.endswith(".NS") or t.endswith(".BO") or t in ("^NSEI", "^BSESN", "^NSEBANK", "^INDIAVIX"):
+        return is_indian_market_open(now_dt=now_dt)
+    return is_us_market_open(now_dt=now_dt)
+
+
+def _default_signal_notifier(event: Dict[str, Any]) -> None:
+    """Best-effort Telegram/Discord notification hook for executed daemon signals."""
+    try:
+        from notifications.alert_dispatcher import AlertDispatcher
+        AlertDispatcher().dispatch_strategy_signal(event)
+    except Exception as exc:
+        logger.debug("AutoTradingDaemon webhook dispatch skipped: %s", exc)
+
+
 def _default_data_fetcher(ticker: str, period: str = "6mo") -> Optional[pd.DataFrame]:
     from data.loader import resolve_ticker, load_ohlcv
     from analytics.indicators import add_indicators
@@ -188,6 +226,8 @@ class AutoTradingDaemon:
         data_fetcher: Optional[Callable[[str], Optional[pd.DataFrame]]] = None,
         order_executor: Optional[Callable[..., Dict[str, Any]]] = None,
         on_signal: Optional[Callable[[Dict[str, Any]], None]] = None,
+        persist: bool = False,
+        db_path: Optional[str] = None,
     ):
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -207,6 +247,8 @@ class AutoTradingDaemon:
         self._data_fetcher = data_fetcher or _default_data_fetcher
         self._order_executor = order_executor or deploy_strategy_signal
         self._on_signal = on_signal
+        self._persist = bool(persist)
+        self._db_path = db_path
 
         self._cycles_run = 0
         self._total_orders = 0
@@ -214,6 +256,64 @@ class AutoTradingDaemon:
         self._last_error: Optional[str] = None
         self._last_order_ts: Dict[str, float] = {}
         self._events: List[Dict[str, Any]] = []
+
+        if self._persist:
+            self._load_persisted_state()
+
+    def _load_persisted_state(self):
+        try:
+            from data.database import load_daemon_state
+            state = load_daemon_state(db_path=self._db_path)
+            cfg = state.get("config") or {}
+            if isinstance(cfg, dict) and cfg:
+                if "watchlist" in cfg and isinstance(cfg["watchlist"], list):
+                    self.watchlist = [str(t).strip() for t in cfg["watchlist"] if str(t).strip()]
+                if cfg.get("strategy_name"):
+                    self.strategy_name = str(cfg["strategy_name"])
+                if cfg.get("broker_name"):
+                    self.broker_name = str(cfg["broker_name"])
+                if cfg.get("quantity") is not None:
+                    self.quantity = int(max(1, cfg["quantity"]))
+                if cfg.get("interval_seconds") is not None:
+                    self.interval_seconds = float(max(0.05, cfg["interval_seconds"]))
+                if "paper_mode" in cfg:
+                    self.paper_mode = bool(cfg["paper_mode"])
+                if "market_hours_only" in cfg:
+                    self.market_hours_only = bool(cfg["market_hours_only"])
+                if cfg.get("min_strength") is not None:
+                    self.min_strength = int(cfg["min_strength"])
+                if cfg.get("cooldown_seconds") is not None:
+                    self.cooldown_seconds = float(max(0.0, cfg["cooldown_seconds"]))
+                if cfg.get("max_orders_per_cycle") is not None:
+                    self.max_orders_per_cycle = int(max(1, cfg["max_orders_per_cycle"]))
+            evs = state.get("events") or []
+            if isinstance(evs, list):
+                self._events = evs[-100:]
+        except Exception as exc:
+            logger.debug("Could not load persisted daemon state: %s", exc)
+
+    def _save_persisted_state(self, save_config: bool = False, save_events: bool = False):
+        if not self._persist:
+            return
+        try:
+            from data.database import save_daemon_state
+            with self._lock:
+                cfg = {
+                    "watchlist": list(self.watchlist),
+                    "strategy_name": self.strategy_name,
+                    "broker_name": self.broker_name,
+                    "quantity": self.quantity,
+                    "interval_seconds": self.interval_seconds,
+                    "paper_mode": self.paper_mode,
+                    "market_hours_only": self.market_hours_only,
+                    "min_strength": self.min_strength,
+                    "cooldown_seconds": self.cooldown_seconds,
+                    "max_orders_per_cycle": self.max_orders_per_cycle,
+                } if save_config else None
+                evs = list(self._events[-100:]) if save_events else None
+            save_daemon_state(config_dict=cfg, events_list=evs, db_path=self._db_path)
+        except Exception as exc:
+            logger.debug("Could not persist daemon state: %s", exc)
 
     def configure(
         self,
@@ -226,6 +326,7 @@ class AutoTradingDaemon:
         market_hours_only: Optional[bool] = None,
         min_strength: Optional[int] = None,
         cooldown_seconds: Optional[float] = None,
+        max_orders_per_cycle: Optional[int] = None,
     ):
         """Update daemon parameters atomically without leaking threads."""
         with self._lock:
@@ -247,12 +348,23 @@ class AutoTradingDaemon:
                 self.min_strength = int(min_strength)
             if cooldown_seconds is not None:
                 self.cooldown_seconds = float(max(0.0, cooldown_seconds))
+            if max_orders_per_cycle is not None:
+                self.max_orders_per_cycle = int(max(1, max_orders_per_cycle))
+        self._save_persisted_state(save_config=True)
+
+    def clear_events(self):
+        """Clear recorded event log in memory (and SQLite when persistence is enabled)."""
+        with self._lock:
+            self._events.clear()
+            self._last_error = None
+        self._save_persisted_state(save_events=True)
 
     def _record_event(self, event: Dict[str, Any]):
         with self._lock:
             self._events.append(event)
             if len(self._events) > 100:
                 self._events = self._events[-100:]
+        self._save_persisted_state(save_events=True)
 
     def run_once(self) -> List[Dict[str, Any]]:
         """Execute a single evaluation cycle across the configured watchlist."""
@@ -273,31 +385,29 @@ class AutoTradingDaemon:
             self._last_run_at = now_iso
             self._last_error = None
 
-        if mkt_only and not is_indian_market_open():
-            event = {
-                "timestamp": now_iso,
-                "ticker": "-",
-                "action": "SKIPPED",
-                "strength": 0,
-                "price": 0.0,
-                "status": "MARKET_CLOSED",
-                "order_id": "-",
-                "paper_mode": paper,
-            }
-            self._record_event(event)
-            return [event]
-
         results: List[Dict[str, Any]] = []
         orders_placed = 0
 
         for ticker in tickers:
             if self._stop_event.is_set():
                 break
+            if mkt_only and not is_market_open_for_ticker(ticker):
+                results.append({
+                    "timestamp": now_iso,
+                    "ticker": ticker,
+                    "action": "SKIPPED",
+                    "strength": 0,
+                    "price": 0.0,
+                    "status": "MARKET_CLOSED",
+                    "order_id": "-",
+                    "paper_mode": paper,
+                })
+                continue
             try:
                 df = self._data_fetcher(ticker)
                 if df is None or df.empty:
                     continue
-                sig = evaluate_live_strategy_signal(df, strategy_name=strategy)
+                sig = evaluate_live_strategy_signal(df, strategy_name=strategy, ticker=ticker)
                 action = sig.get("action", "HOLD")
                 strength = int(sig.get("strength", 0))
 
@@ -355,10 +465,16 @@ class AutoTradingDaemon:
                     paper_mode=paper,
                 )
 
-                with self._lock:
-                    self._last_order_ts[cd_key] = now_ts
-                    self._total_orders += 1
-                orders_placed += 1
+                exec_status = str(exec_res.get("status", "COMPLETE")).upper()
+                is_failed = exec_status in ("ERROR", "REJECTED", "FAILED", "CANCELLED")
+                if not is_failed:
+                    with self._lock:
+                        self._last_order_ts[cd_key] = now_ts
+                        self._total_orders += 1
+                    orders_placed += 1
+                else:
+                    with self._lock:
+                        self._last_error = f"{ticker}: Order {exec_status} ({exec_res.get('message', '')})"
 
                 ev = {
                     "timestamp": now_iso,
@@ -368,7 +484,7 @@ class AutoTradingDaemon:
                     "price": float(sig.get("entry_price", 0.0)),
                     "stop_loss": sig.get("stop_loss"),
                     "take_profit": sig.get("take_profit"),
-                    "status": exec_res.get("status", "COMPLETE"),
+                    "status": exec_status,
                     "order_id": exec_res.get("order_id", "-"),
                     "paper_mode": paper,
                     "rationale": sig.get("rationale", ""),
@@ -376,7 +492,7 @@ class AutoTradingDaemon:
                 self._record_event(ev)
                 results.append(ev)
 
-                if self._on_signal is not None:
+                if not is_failed and self._on_signal is not None:
                     try:
                         self._on_signal(ev)
                     except Exception as cb_exc:
@@ -464,6 +580,7 @@ class AutoTradingDaemon:
                     "market_hours_only": self.market_hours_only,
                     "min_strength": self.min_strength,
                     "cooldown_seconds": self.cooldown_seconds,
+                    "max_orders_per_cycle": self.max_orders_per_cycle,
                 },
             }
 
@@ -477,5 +594,8 @@ def get_auto_trader() -> AutoTradingDaemon:
     global _GLOBAL_DAEMON
     with _SINGLETON_LOCK:
         if _GLOBAL_DAEMON is None:
-            _GLOBAL_DAEMON = AutoTradingDaemon()
+            _GLOBAL_DAEMON = AutoTradingDaemon(
+                on_signal=_default_signal_notifier,
+                persist=True,
+            )
         return _GLOBAL_DAEMON
