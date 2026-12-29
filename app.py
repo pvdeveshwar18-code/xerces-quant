@@ -283,8 +283,19 @@ if search:
         selected_ticker = resolve_ticker(search, market_mode=market_mode)
         selected_name   = search.upper().replace(".NS","").replace(".BO","").replace("=F","")
 
-# Dashboard Landing Page
+# Dashboard Landing Page (or 1-click Simple Investing Guide shortcut)
 if is_dashboard:
+    if st.session_state.get("show_autopilot_landing"):
+        if st.button("← Back to Market Overview", key="back_to_overview_btn"):
+            st.session_state["show_autopilot_landing"] = False
+            st.rerun()
+        _cfg_l = st.session_state.get("config", {})
+        render_autopilot_tab(
+            allocated_capital=float(_cfg_l.get("CAPITAL_POOL", 100000)),
+            risk_per_trade=float(_cfg_l.get("MAX_RISK_PER_TRADE", 1.5)),
+            market_mode=market_mode,
+        )
+        st.stop()
     with st.spinner("Loading market indices..."):
         idx_data = load_indices(market_mode=market_mode)
     render_dashboard_landing(idx_data, market_mode=market_mode)

@@ -149,6 +149,34 @@ class TestWatchdogStressAndSimpleBrief(unittest.TestCase):
         with patch("worker.run_autopilot_cycle", return_value=fake):
             self.assertEqual(worker.main(["--mode", "morning", "--style", "simple", "--dry-run", "--json"]), 0)
 
+    def test_build_simple_family_pdf_valid_bytes(self):
+        report = {
+            "generated_at": "2026-12-29T09:00:00",
+            "market": "IN",
+            "capital": 250000.0,
+            "currency": "₹",
+            "regime": {
+                "regime": "RISK_ON",
+                "allocation": ap.REGIME_ALLOCATIONS["RISK_ON"],
+            },
+            "watch_actions": [
+                {"name": "HDFC Bank", "ticker": "HDFCBANK.NS", "pnl_pct": 6.4, "plain_title": "Move Safety Exit to Cost"},
+            ],
+            "metals": {
+                "assets": [
+                    {"metal": "GOLD", "name": "Nippon Gold BeES", "ticker": "GOLDBEES.NS", "action": "ACCUMULATE", "price": 80.0, "portfolio_weight_pct": 6.5, "qty": 203},
+                    {"metal": "SILVER", "name": "Nippon Silver BeES", "ticker": "SILVERBEES.NS", "action": "HOLD", "price": 95.0, "portfolio_weight_pct": 3.5, "qty": 92},
+                ]
+            },
+            "core": [{"name": "TCS", "ticker": "TCS.NS", "action": "ACCUMULATE", "price": 4100.0, "weight_pct": 25.0, "ret_1y": 18.2}],
+            "swings": [{"name": "Infosys", "ticker": "INFY.NS", "price": 1850.0, "target_1": 2010.0, "stop_loss": 1765.0, "qty": 12, "risk_amount": 1020.0}],
+            "stress_test": {"available": True, "plain_summary": "Over the last 5.0 years, ₹250,000 grew steadily with lower drops."},
+        }
+        pdf_bytes = ap.build_simple_family_pdf(report)
+        self.assertIsInstance(pdf_bytes, bytes)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+        self.assertGreater(len(pdf_bytes), 1500)
+
 
 if __name__ == "__main__":
     unittest.main()

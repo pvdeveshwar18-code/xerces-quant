@@ -18,6 +18,7 @@ from data.storage import add_to_watchlist
 from engine.autopilot import (
     _plain_regime_advice,
     _plain_regime_label,
+    build_simple_family_pdf,
     grade_open_signals,
     run_autopilot_cycle,
 )
@@ -416,15 +417,30 @@ def render_autopilot_tab(allocated_capital: float, risk_per_trade: float, market
         st.markdown(f'<p class="section-header">{p_hdr}</p>', unsafe_allow_html=True)
         _render_stress_chart(report.get("stress_test") or {}, csym=csym)
 
-        # Downloadable family brief
+        # Downloadable family brief (Printable PDF + Text)
         dl_text = report.get("simple_brief_markdown") if is_simple else report.get("brief_markdown")
-        if dl_text:
-            st.download_button(
-                "📄 Download Today's Guide (Text)" if is_simple else "📄 Download Action Plan (Markdown)",
-                dl_text.encode("utf-8"),
-                f"xerces_guide_{mk.lower()}.md",
-                "text/markdown",
-            )
+        dl_c1, dl_c2 = st.columns(2)
+        with dl_c1:
+            try:
+                pdf_bytes = build_simple_family_pdf(report)
+                st.download_button(
+                    "🖨️ Download Printable PDF Guide",
+                    pdf_bytes,
+                    f"xerces_family_guide_{mk.lower()}.pdf",
+                    "application/pdf",
+                    use_container_width=True,
+                )
+            except Exception as pdf_exc:
+                st.caption(f"PDF export unavailable: {pdf_exc}")
+        with dl_c2:
+            if dl_text:
+                st.download_button(
+                    "📄 Download Text Guide" if is_simple else "📄 Download Action Plan (Markdown)",
+                    dl_text.encode("utf-8"),
+                    f"xerces_guide_{mk.lower()}.md",
+                    "text/markdown",
+                    use_container_width=True,
+                )
 
     # ── SELF-GRADING TRACK RECORD ───────────────────────────────────────────
     st.markdown("---")

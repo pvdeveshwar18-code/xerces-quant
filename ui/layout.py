@@ -113,6 +113,21 @@ def render_dashboard_landing(idx_data: dict[str, pd.DataFrame], market_mode: str
 
     st.markdown(f'<h2 class="xerces-title" style="font-size:1.5rem;margin-bottom:12px;">📊 LIVE {m_label} MARKET OVERVIEW</h2>', unsafe_allow_html=True)
 
+    # Prominent 1-click entry for Simple Family Investing Guide (no chart search needed)
+    st.markdown(
+        """<div class="glass-card" style="border-left:5px solid #00e87a;padding:12px 16px;margin-bottom:12px;">
+            <b style="color:#00e87a;font-size:1.05rem;">🎯 Want today's simple Buy / Hold / Gold &amp; Silver plan?</b>
+            <div style="font-size:12.5px;color:#ddeeff;margin-top:3px;">
+                No need to search stocks or read charts. Open the easy, plain-English Daily Investing Guide in one click.
+            </div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+    if st.button("📋 Open Today's Simple Investing Guide (Stocks + Gold & Silver)", use_container_width=True, key="landing_open_autopilot_btn"):
+        st.session_state["show_autopilot_landing"] = True
+        st.session_state["xerces_active_tab"] = "🎯 ACTION PLAN"
+        st.rerun()
+
     cols = st.columns(6)
     for col, (sym, name, clr) in zip(cols, INDEX_META):
         try:

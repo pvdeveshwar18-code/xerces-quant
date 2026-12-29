@@ -1237,6 +1237,198 @@ def format_simple_brief(report: Dict, max_swing: int = 4) -> str:
     return "\n".join(lines)
 
 
+def _pdf_safe(text: str) -> str:
+    """Replace glyphs not supported by built-in ReportLab Helvetica fonts."""
+    s = str(text or "")
+    for src, dst in [
+        ("₹", "Rs. "),
+        ("—", "-"),
+        ("–", "-"),
+        ("≈", "~"),
+        ("·", "|"),
+        ("•", "-"),
+        ("’", "'"),
+        ("“", '"'),
+        ("”", '"'),
+    ]:
+        s = s.replace(src, dst)
+    return s.encode("latin-1", "ignore").decode("latin-1").strip()
+
+
+def build_simple_family_pdf(report: Dict) -> bytes:
+    """
+    Generate a clean, light-theme, printable A4 PDF summary of today's Investing Guide
+    designed for effortless reading, printing, or sharing with family.
+    """
+    import io
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=1.5 * cm,
+        rightMargin=1.5 * cm,
+        topMargin=1.4 * cm,
+        bottomMargin=1.4 * cm,
+    )
+    styles = getSampleStyleSheet()
+    s_title = ParagraphStyle("XT", parent=styles["Heading1"], fontName="Helvetica-Bold", fontSize=18, textColor=colors.HexColor("#0f2942"), spaceAfter=4)
+    s_sub = ParagraphStyle("XS", parent=styles["Normal"], fontName="Helvetica", fontSize=9.5, textColor=colors.HexColor("#4a607a"), spaceAfter=10)
+    s_h2 = ParagraphStyle("XH", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=12, textColor=colors.HexColor("#0a5ea6"), spaceBefore=10, spaceAfter=5)
+    s_body = ParagraphStyle("XB", parent=styles["Normal"], fontName="Helvetica", fontSize=9.5, leading=13, textColor=colors.HexColor("#1a2b3c"))
+    s_disc = ParagraphStyle("XD", parent=styles["Normal"], fontName="Helvetica-Oblique", fontSize=8, leading=11, textColor=colors.HexColor("#64748b"), spaceBefore=14)
+
+    def _tbl(rows, col_widths, header_bg="#0f2942"):
+        t = Table(rows, colWidths=col_widths, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(header_bg)),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, 0), 8.5),
+            ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+            ("FONTSIZE", (0, 1), (-1, -1), 8.5),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f3f6fa")]),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+        return t
+
+    reg = report.get("regime", {})
+    alloc = reg.get("allocation", {})
+    cap = float(report.get("capital", 100000.0) or 100000.0)
+    csym = _pdf_safe(report.get("currency", "₹"))
+    mk = _pdf_safe(report.get("market", "IN"))
+    mood = _pdf_safe(_plain_regime_label(reg.get("regime", "CAUTION")))
+    advice = _pdf_safe(_plain_regime_advice(reg.get("regime", "CAUTION")))
+    gen_at = _pdf_safe(str(report.get("generated_at", datetime.date.today().isoformat()))[:10])
+
+    mood_bg = (
+        "#dcfce7" if reg.get("regime") == "RISK_ON"
+        else "#fef9c3" if reg.get("regime") == "CAUTION"
+        else "#fee2e2"
+    )
+    mood_fg = (
+        "#166534" if reg.get("regime") == "RISK_ON"
+        else "#854d0e" if reg.get("regime") == "CAUTION"
+        else "#991b1b"
+    )
+
+    story = [
+        Paragraph("XERCES - Daily Investing Guide", s_title),
+        Paragraph(f"Market: {mk}  |  Date: {gen_at}  |  Planning Amount: {csym}{cap:,.0f}", s_sub),
+    ]
+
+    banner = Table([[Paragraph(f"<b>Market Mood: {mood}</b><br/>{advice}", ParagraphStyle("MB", parent=s_body, textColor=colors.HexColor(mood_fg)))]], colWidths=[18 * cm])
+    banner.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(mood_bg)),
+        ("BOX", (0, 0), (-1, -1), 1.0, colors.HexColor(mood_fg)),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+        ("TOPPADDING", (0, 0), (-1, -1), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+    ]))
+    story.append(banner)
+
+    # 1. Recommended Money Split
+    story.append(Paragraph("1. Recommended Money Split", s_h2))
+    split_rows = [
+        ["Bucket", "Share", "Approx. Amount", "Purpose"],
+        ["Long-Term Stocks (1-10 Yrs)", f"{alloc.get('core_pct', 0)*100:.0f}%", f"{csym}{cap*alloc.get('core_pct', 0):,.0f}", "Steady compounding leaders"],
+        ["Gold & Silver Safety", f"{alloc.get('metals_pct', 0)*100:.0f}%", f"{csym}{cap*alloc.get('metals_pct', 0):,.0f}", "Inflation & crash cushion"],
+        ["Short-Term Ideas (1-4 Wks)", f"{alloc.get('swing_pct', 0)*100:.0f}%", f"{csym}{cap*alloc.get('swing_pct', 0):,.0f}", "Optional quick opportunities"],
+        ["Safe Cash Reserve", f"{alloc.get('cash_pct', 0)*100:.0f}%", f"{csym}{cap*alloc.get('cash_pct', 0):,.0f}", "Safety & buying dips"],
+    ]
+    story.append(_tbl(split_rows, [5.5 * cm, 2.0 * cm, 3.8 * cm, 6.7 * cm]))
+
+    # 2. Holdings Checkup
+    watch = report.get("watch_actions") or []
+    if watch:
+        story.append(Paragraph("2. Check Your Current Holdings", s_h2))
+        w_rows = [["Holding", "P&L %", "What To Do"]]
+        for w in watch[:8]:
+            w_rows.append([
+                _pdf_safe(f"{w.get('name', '')} ({w.get('ticker', '')})"),
+                f"{float(w.get('pnl_pct', 0.0)):+.1f}%",
+                _pdf_safe(w.get("plain_title", "Hold Steady")),
+            ])
+        story.append(_tbl(w_rows, [7.0 * cm, 2.5 * cm, 8.5 * cm], header_bg="#334155"))
+
+    # 3. Gold & Silver Sleeve
+    metals = (report.get("metals") or {}).get("assets") or []
+    if metals:
+        story.append(Paragraph("3. Gold & Silver Guide", s_h2))
+        m_rows = [["Metal / ETF", "Buy Code", "Action", "Price", "Share", "Est. Qty"]]
+        for m in metals:
+            act = "Add Gradually" if m.get("action") == "ACCUMULATE" else "Hold Steady"
+            m_rows.append([
+                _pdf_safe(f"{str(m.get('metal', '')).title()} - {m.get('name', '')}"),
+                _pdf_safe(m.get("ticker", "")),
+                act,
+                f"{csym}{float(m.get('price', 0)):,.2f}",
+                f"{float(m.get('portfolio_weight_pct', 0)):.1f}%",
+                str(m.get("qty", 0)),
+            ])
+        story.append(_tbl(m_rows, [6.2 * cm, 3.0 * cm, 2.8 * cm, 2.5 * cm, 1.8 * cm, 1.7 * cm], header_bg="#854d0e"))
+
+    # 4. Long-Term Winners (1-10 Years)
+    core = report.get("core") or []
+    if core:
+        story.append(Paragraph("4. Long-Term Picks (Hold 1-10 Years)", s_h2))
+        c_rows = [["Company", "Code", "What To Do", "Price", "Share", "1-Yr %"]]
+        for c in core[:8]:
+            act = "Add Gradually" if c.get("action") == "ACCUMULATE" else ("Hold Steady" if c.get("action") == "HOLD" else "Avoid Fresh Buy")
+            c_rows.append([
+                _pdf_safe(c.get("name", "")),
+                _pdf_safe(c.get("ticker", "")),
+                act,
+                f"{csym}{float(c.get('price', 0)):,.2f}",
+                f"{float(c.get('weight_pct', 0)):.1f}%",
+                f"{float(c.get('ret_1y', 0)):+.1f}%",
+            ])
+        story.append(_tbl(c_rows, [5.2 * cm, 3.0 * cm, 3.1 * cm, 2.7 * cm, 1.8 * cm, 2.2 * cm]))
+
+    # 5. Optional Short-Term Ideas (1-4 Weeks)
+    swings = report.get("swings") or []
+    story.append(Paragraph("5. Optional Short-Term Ideas (1-4 Weeks)", s_h2))
+    if not swings:
+        story.append(Paragraph("No high-confidence short-term ideas today. Keeping cash and Gold/Silver safe is the smart choice.", s_body))
+    else:
+        s_rows = [["Stock", "Buy Around", "Profit Goal", "Safety Exit", "Qty", "Worst Loss"]]
+        for s in swings[:5]:
+            s_rows.append([
+                _pdf_safe(f"{s.get('name', '')} ({s.get('ticker', '')})"),
+                f"{csym}{float(s.get('price', 0)):,.2f}",
+                f"{csym}{float(s.get('target_1', 0)):,.2f}",
+                f"{csym}{float(s.get('stop_loss', 0)):,.2f}",
+                str(s.get("qty", 0)),
+                f"{csym}{float(s.get('risk_amount', 0)):,.0f}",
+            ])
+        story.append(_tbl(s_rows, [5.5 * cm, 2.7 * cm, 2.7 * cm, 2.7 * cm, 1.5 * cm, 2.9 * cm], header_bg="#166534"))
+
+    # 6. Historical Proof
+    stress = report.get("stress_test") or {}
+    if stress.get("available") and stress.get("plain_summary"):
+        story.append(Paragraph("6. Why Gold & Silver Help Protect Your Money", s_h2))
+        story.append(Paragraph(_pdf_safe(stress["plain_summary"]), s_body))
+
+    story.append(Spacer(1, 0.3 * cm))
+    story.append(Paragraph(
+        "Important Note: XERCES is a personal research and decision-support tool. It is not SEBI-registered "
+        "financial advice. Always invest money you can afford to leave untouched and review before placing real orders.",
+        s_disc,
+    ))
+
+    doc.build(story)
+    return buf.getvalue()
+
+
 def format_opportunity_brief(report: Dict, max_swing: int = 5) -> str:
     """Format a crisp phone-friendly Telegram/Discord Action Plan digest."""
     reg = report["regime"]
