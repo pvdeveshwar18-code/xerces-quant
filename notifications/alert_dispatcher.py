@@ -3,10 +3,11 @@ Notification & Signal Alert Dispatcher for Xerces Engine.
 Supports Telegram Bot alerts, Discord Webhooks, and Watchlist Entry Point Hit notifications.
 """
 
+import os
 import requests
 import json
 import pandas as pd
-from data.loader import load_ohlcv, resolve_ticker, get_currency_symbol
+from data.loader import load_ohlcv, resolve_ticker, get_currency_symbol, get_currency_symbol
 from analytics.indicators import add_indicators
 from engine.decision_engine import evaluate_stock
 
@@ -15,7 +16,11 @@ def _get_currency_symbol(ticker: str) -> str:
 
 class AlertDispatcher:
     def __init__(self, telegram_bot_token: str = "", telegram_chat_id: str = "", discord_webhook_url: str = ""):
-        # Auto-load saved credentials from SQLite database if not explicitly provided
+        # Check environment variables first (for headless worker / GitHub Actions cron)
+        telegram_bot_token = telegram_bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+        telegram_chat_id = telegram_chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")
+        discord_webhook_url = discord_webhook_url or os.environ.get("DISCORD_WEBHOOK_URL", "")
+        # Auto-load saved credentials from SQLite database if still missing
         if not (telegram_bot_token and telegram_chat_id) and not discord_webhook_url:
             try:
                 from data.database import load_notification_config
@@ -101,6 +106,14 @@ class AlertDispatcher:
         )
         return t_ok or d_ok
 
+    def dispatch_opportunity_brief(self, brief_markdown: str, title: str = "🎯 XERCES Daily Action Plan") -> dict:
+        """Send an autonomous opportunity brief digest to configured Telegram/Discord channels."""
+        # Respect Telegram's 4096-char limit and Discord embed's 4096-char limit safely
+        trimmed = brief_markdown[:3900]
+        tg_ok = self.send_telegram_alert(trimmed) if (self.telegram_bot_token and self.telegram_chat_id) else None
+        dc_ok = self.send_discord_alert(title=title, description=trimmed, color=52223) if self.discord_webhook_url else None
+        return {"telegram": tg_ok, "discord": dc_ok}
+
     def dispatch_strategy_signal(self, event_dict: dict) -> bool:
         """Dispatch an auto-trading daemon strategy execution event to Telegram/Discord."""
         ticker = str(event_dict.get("ticker", "N/A"))
@@ -135,6 +148,14 @@ class AlertDispatcher:
             color=color,
         )
         return t_ok or d_ok
+
+    def dispatch_opportunity_brief(self, brief_markdown: str, title: str = "🎯 XERCES Daily Action Plan") -> dict:
+        """Send an autonomous opportunity brief digest to configured Telegram/Discord channels."""
+        # Respect Telegram's 4096-char limit and Discord embed's 4096-char limit safely
+        trimmed = brief_markdown[:3900]
+        tg_ok = self.send_telegram_alert(trimmed) if (self.telegram_bot_token and self.telegram_chat_id) else None
+        dc_ok = self.send_discord_alert(title=title, description=trimmed, color=52223) if self.discord_webhook_url else None
+        return {"telegram": tg_ok, "discord": dc_ok}
 
     def check_watchlist_entry_hits(self, watchlist: list, timeframe: str = "Swing Trading (1-4 Weeks)") -> list:
         """

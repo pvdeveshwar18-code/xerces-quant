@@ -27,6 +27,7 @@ st.session_state.setdefault("config", CONFIG)
 from utils import db
 db.init_db()
 
+from ui.tabs.autopilot import render_autopilot_tab
 from ui.tabs.chart import render_chart_tab
 from ui.tabs.forecast import render_forecast_tab
 from ui.tabs.backtest import render_backtest_tab
@@ -672,7 +673,7 @@ st.markdown("<br>", unsafe_allow_html=True)
 # TABS DISPATCHER
 # ══════════════════════════════════════════════════════════════════════════════
 TAB_OPTIONS = [
-    "📊 CHART", "🔮 FORECAST", "📈 BACKTEST", "📡 SCANNER",
+    "🎯 ACTION PLAN", "📊 CHART", "🔮 FORECAST", "📈 BACKTEST", "📡 SCANNER",
     "🛡️ RISK", "🛒 ORDER", "💼 PORTFOLIO", "🌐 MACRO", "📊 FII/DII", "🌊 INFLOW/OUTFLOW", "🎯 OPTIONS", "📋 FUNDAMENTALS", "📰 NEWS",
     "🔥 HEATMAP", "🔄 COMPARE", "🤖 AI ANALYST", "📓 JOURNAL", "📄 EXPORT",
     "❓ MANUAL",
@@ -691,7 +692,14 @@ def _ensure_backtest():
         st.session_state[_bt_cache_key] = run_backtest(df, backtest_strategy)
     return st.session_state[_bt_cache_key]
 
-if active_tab == "📊 CHART":
+if active_tab == "🎯 ACTION PLAN":
+    render_autopilot_tab(
+        allocated_capital=allocated_capital,
+        risk_per_trade=risk_per_trade,
+        market_mode=market_mode,
+    )
+
+elif active_tab == "📊 CHART":
     bt_df, trades, buy_x, buy_y, sell_x, sell_y = _ensure_backtest()
     render_chart_tab(
         df=df, signal=signal, strength=strength, rsi_val=rsi_val,

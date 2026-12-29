@@ -127,6 +127,37 @@ def init_db(db_path: Optional[Path | str] = None):
         )
         """)
 
+        # 6. Autonomous Signal Ledger (self-grading forward track record)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS signal_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            signal_key TEXT UNIQUE,
+            created_date TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            name TEXT,
+            sleeve TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            action TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            stop_loss REAL DEFAULT 0.0,
+            target_1 REAL DEFAULT 0.0,
+            target_2 REAL DEFAULT 0.0,
+            qty INTEGER DEFAULT 1,
+            risk_amount REAL DEFAULT 0.0,
+            conviction REAL DEFAULT 0.0,
+            regime TEXT DEFAULT 'UNKNOWN',
+            status TEXT DEFAULT 'OPEN',
+            exit_price REAL,
+            exit_date TEXT,
+            pnl_pct REAL DEFAULT 0.0,
+            benchmark_entry REAL,
+            benchmark_exit REAL,
+            alpha_pct REAL DEFAULT 0.0,
+            rationale TEXT DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
         conn.commit()
     finally:
         conn.close()
@@ -574,3 +605,185 @@ def migrate_legacy_files(data_dir: Optional[Path | str] = None, db_path: Optiona
         _set_meta("migrated_journal", "1", db_path=db_path)
 
     return migrated
+
+# ── Autonomous Signal Ledger & Trust Scorecard ──────────────────────────────
+def log_signal_db(signal_dict: dict, db_path: Optional[Path | str] = None) -> bool:
+    """
+    Insert a recommendation into signal_ledger idempotently (keyed by signal_key).
+    Returns True if a new row was inserted, False if it already existed.
+    """
+    created_date = str(signal_dict.get("created_date") or datetime.date.today().isoformat())
+    ticker = str(signal_dict.get("ticker", "")).strip().upper()
+    sleeve = str(signal_dict.get("sleeve", "SWING")).strip().upper()
+    strategy = str(signal_dict.get("strategy", "Composite")).strip()
+    if not ticker:
+        return False
+    signal_key = str(signal_dict.get("signal_key") or f"{created_date}:{ticker}:{sleeve}:{strategy}")
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """INSERT OR IGNORE INTO signal_ledger (
+                signal_key, created_date, ticker, name, sleeve, strategy, action,
+                entry_price, stop_loss, target_1, target_2, qty, risk_amount,
+                conviction, regime, status, exit_price, exit_date, pnl_pct,
+                benchmark_entry, benchmark_exit, alpha_pct, rationale
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                signal_key,
+                created_date,
+                ticker,
+                str(signal_dict.get("name", ticker)),
+                sleeve,
+                strategy,
+                str(signal_dict.get("action", "BUY")).upper(),
+                float(signal_dict.get("entry_price", 0.0) or 0.0),
+                float(signal_dict.get("stop_loss", 0.0) or 0.0),
+                float(signal_dict.get("target_1", 0.0) or 0.0),
+                float(signal_dict.get("target_2", 0.0) or 0.0),
+                int(signal_dict.get("qty", 1) or 1),
+                float(signal_dict.get("risk_amount", 0.0) or 0.0),
+                float(signal_dict.get("conviction", 0.0) or 0.0),
+                str(signal_dict.get("regime", "UNKNOWN")),
+                str(signal_dict.get("status", "OPEN")).upper(),
+                signal_dict.get("exit_price"),
+                signal_dict.get("exit_date"),
+                float(signal_dict.get("pnl_pct", 0.0) or 0.0),
+                signal_dict.get("benchmark_entry"),
+                signal_dict.get("benchmark_exit"),
+                float(signal_dict.get("alpha_pct", 0.0) or 0.0),
+                str(signal_dict.get("rationale", "") or ""),
+            ),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+def load_signals_db(
+    status: Optional[str] = None,
+    sleeve: Optional[str] = None,
+    limit: int = 500,
+    db_path: Optional[Path | str] = None,
+) -> list[dict]:
+    """Load signal ledger rows ordered newest first."""
+    clauses = []
+    params = []
+    if status:
+        clauses.append("status = ?")
+        params.append(str(status).upper())
+    if sleeve:
+        clauses.append("sleeve = ?")
+        params.append(str(sleeve).upper())
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(int(limit))
+    conn = _connect(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute(f"SELECT * FROM signal_ledger {where} ORDER BY created_date DESC, id DESC LIMIT ?", params)
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+def update_signal_outcome_db(
+    signal_id: int,
+    status: str,
+    exit_price: Optional[float],
+    exit_date: Optional[str],
+    pnl_pct: float,
+    benchmark_exit: Optional[float] = None,
+    alpha_pct: float = 0.0,
+    db_path: Optional[Path | str] = None,
+):
+    """Update outcome and mark-to-market metrics for a single ledger row."""
+    conn = _connect(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """UPDATE signal_ledger
+               SET status = ?, exit_price = ?, exit_date = ?, pnl_pct = ?,
+                   benchmark_exit = ?, alpha_pct = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?""",
+            (
+                str(status).upper(),
+                float(exit_price) if exit_price is not None else None,
+                exit_date,
+                round(float(pnl_pct), 3),
+                float(benchmark_exit) if benchmark_exit is not None else None,
+                round(float(alpha_pct), 3),
+                int(signal_id),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+def compute_trust_scorecard_db(
+    db_path: Optional[Path | str] = None,
+    min_closed_for_pause: int = 10,
+) -> dict:
+    """
+    Compute live forward-tracked Trust Scorecard across the signal ledger.
+    Strategies with >= min_closed_for_pause closed signals and negative expectancy
+    are automatically flagged in ``paused_strategies``.
+    """
+    rows = load_signals_db(limit=2000, db_path=db_path)
+    closed_statuses = {"TARGET_HIT", "STOP_HIT", "EXPIRED", "CLOSED"}
+
+    def _summarize(subset: list[dict]) -> dict:
+        closed = [r for r in subset if str(r.get("status", "")).upper() in closed_statuses]
+        open_cnt = sum(1 for r in subset if str(r.get("status", "")).upper() == "OPEN")
+        if not closed:
+            return {
+                "total": len(subset),
+                "open": open_cnt,
+                "closed": 0,
+                "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "expectancy_pct": 0.0,
+                "avg_alpha_pct": 0.0,
+                "status": "COLLECTING_DATA",
+            }
+        pnls = [float(r.get("pnl_pct", 0.0) or 0.0) for r in closed]
+        alphas = [float(r.get("alpha_pct", 0.0) or 0.0) for r in closed]
+        wins = [p for p in pnls if p > 0]
+        losses = [abs(p) for p in pnls if p < 0]
+        win_rate = (len(wins) / len(pnls)) * 100.0
+        pf = (sum(wins) / sum(losses)) if losses and sum(losses) > 0 else (99.0 if wins else 0.0)
+        expectancy = sum(pnls) / len(pnls)
+        avg_alpha = sum(alphas) / len(alphas)
+        if len(closed) >= min_closed_for_pause and expectancy < 0:
+            trust_status = "PAUSED"
+        elif len(closed) >= min_closed_for_pause and expectancy > 0:
+            trust_status = "PROVEN"
+        else:
+            trust_status = "PROVING"
+        return {
+            "total": len(subset),
+            "open": open_cnt,
+            "closed": len(closed),
+            "win_rate": round(win_rate, 1),
+            "profit_factor": round(pf, 2),
+            "expectancy_pct": round(expectancy, 2),
+            "avg_alpha_pct": round(avg_alpha, 2),
+            "status": trust_status,
+        }
+
+    by_strategy: dict[str, list[dict]] = {}
+    by_sleeve: dict[str, list[dict]] = {}
+    for r in rows:
+        by_strategy.setdefault(str(r.get("strategy", "Composite")), []).append(r)
+        by_sleeve.setdefault(str(r.get("sleeve", "SWING")), []).append(r)
+
+    strat_stats = {k: _summarize(v) for k, v in sorted(by_strategy.items())}
+    sleeve_stats = {k: _summarize(v) for k, v in sorted(by_sleeve.items())}
+    paused = [k for k, s in strat_stats.items() if s["status"] == "PAUSED"]
+
+    return {
+        "overall": _summarize(rows),
+        "by_strategy": strat_stats,
+        "by_sleeve": sleeve_stats,
+        "paused_strategies": paused,
+    }

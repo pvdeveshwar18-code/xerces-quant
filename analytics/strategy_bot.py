@@ -195,6 +195,22 @@ def _default_signal_notifier(event: Dict[str, Any]) -> None:
         logger.debug("AutoTradingDaemon webhook dispatch skipped: %s", exc)
 
 
+def _lookup_ticker_sector(ticker: str) -> str:
+    """Best-effort sector lookup from data.loader.SECTORS for concentration caps."""
+    sym = str(ticker or "").upper().replace(".NS", "").replace(".BO", "").strip()
+    if sym in ("GOLDBEES", "GOLDCASE", "SILVERBEES", "GLD", "SLV", "GC=F", "SI=F"):
+        return "Precious Metals"
+    try:
+        from data.loader import SECTORS
+        for sector_name, stocks in SECTORS.items():
+            for _, s in stocks:
+                if str(s).upper() == sym:
+                    return str(sector_name)
+    except Exception:
+        pass
+    return "Other"
+
+
 def _default_data_fetcher(ticker: str, period: str = "6mo") -> Optional[pd.DataFrame]:
     from data.loader import resolve_ticker, load_ohlcv
     from analytics.indicators import add_indicators
@@ -228,6 +244,11 @@ class AutoTradingDaemon:
         on_signal: Optional[Callable[[Dict[str, Any]], None]] = None,
         persist: bool = False,
         db_path: Optional[str] = None,
+        max_open_positions: int = 8,
+        max_per_sector: Optional[int] = None,
+        max_daily_loss_pct: float = 3.0,
+        daily_pnl_pct_provider: Optional[Callable[[], float]] = None,
+        paused_strategies_provider: Optional[Callable[[], List[str]]] = None,
     ):
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -243,18 +264,24 @@ class AutoTradingDaemon:
         self.cooldown_seconds = float(max(0.0, cooldown_seconds))
         self.market_hours_only = bool(market_hours_only)
         self.min_strength = int(min_strength)
+        self.max_open_positions = int(max(1, max_open_positions))
+        self.max_per_sector = int(max(1, max_per_sector)) if max_per_sector is not None else None
+        self.max_daily_loss_pct = float(max(0.1, max_daily_loss_pct))
 
         self._data_fetcher = data_fetcher or _default_data_fetcher
         self._order_executor = order_executor or deploy_strategy_signal
         self._on_signal = on_signal
         self._persist = bool(persist)
         self._db_path = db_path
+        self._daily_pnl_pct_provider = daily_pnl_pct_provider
+        self._paused_strategies_provider = paused_strategies_provider
 
         self._cycles_run = 0
         self._total_orders = 0
         self._last_run_at: Optional[str] = None
         self._last_error: Optional[str] = None
         self._last_order_ts: Dict[str, float] = {}
+        self._open_positions: Dict[str, str] = {}  # ticker -> sector
         self._events: List[Dict[str, Any]] = []
 
         if self._persist:
@@ -388,6 +415,48 @@ class AutoTradingDaemon:
         results: List[Dict[str, Any]] = []
         orders_placed = 0
 
+        # Portfolio-level daily drawdown circuit breaker
+        if self._daily_pnl_pct_provider is not None:
+            try:
+                cur_pnl_pct = float(self._daily_pnl_pct_provider())
+                if cur_pnl_pct <= -abs(self.max_daily_loss_pct):
+                    ev = {
+                        "timestamp": now_iso,
+                        "ticker": "-",
+                        "action": "HALTED",
+                        "strength": 0,
+                        "price": 0.0,
+                        "status": "CIRCUIT_BREAKER",
+                        "order_id": "-",
+                        "paper_mode": paper,
+                        "rationale": f"Daily P&L {cur_pnl_pct:.2f}% breached -{self.max_daily_loss_pct:.2f}% limit.",
+                    }
+                    self._record_event(ev)
+                    return [ev]
+            except Exception as cb_exc:
+                logger.warning("Daily PnL provider failed: %s", cb_exc)
+
+        # Auto-pause guard from Signal Ledger trust scorecard
+        if self._paused_strategies_provider is not None:
+            try:
+                paused = set(self._paused_strategies_provider() or [])
+                if strategy in paused:
+                    ev = {
+                        "timestamp": now_iso,
+                        "ticker": "-",
+                        "action": "PAUSED",
+                        "strength": 0,
+                        "price": 0.0,
+                        "status": "STRATEGY_PAUSED",
+                        "order_id": "-",
+                        "paper_mode": paper,
+                        "rationale": f"Strategy '{strategy}' paused due to negative forward expectancy.",
+                    }
+                    self._record_event(ev)
+                    return [ev]
+            except Exception:
+                pass
+
         for ticker in tickers:
             if self._stop_event.is_set():
                 break
@@ -437,6 +506,39 @@ class AutoTradingDaemon:
                     })
                     continue
 
+                # Portfolio-level position & sector concentration guardrails (for new BUY entries)
+                t_key = ticker.upper()
+                if action == "BUY":
+                    t_sector = _lookup_ticker_sector(t_key)
+                    with self._lock:
+                        open_count = len(self._open_positions)
+                        sector_count = sum(1 for tk, sc in self._open_positions.items() if sc == t_sector and tk != t_key)
+                        already_open = t_key in self._open_positions
+                    if not already_open and open_count >= self.max_open_positions:
+                        results.append({
+                            "timestamp": now_iso,
+                            "ticker": ticker,
+                            "action": action,
+                            "strength": strength,
+                            "price": float(sig.get("entry_price", 0.0)),
+                            "status": "MAX_POSITIONS",
+                            "order_id": "-",
+                            "paper_mode": paper,
+                        })
+                        continue
+                    if not already_open and self.max_per_sector is not None and sector_count >= self.max_per_sector:
+                        results.append({
+                            "timestamp": now_iso,
+                            "ticker": ticker,
+                            "action": action,
+                            "strength": strength,
+                            "price": float(sig.get("entry_price", 0.0)),
+                            "status": "SECTOR_CAP",
+                            "order_id": "-",
+                            "paper_mode": paper,
+                        })
+                        continue
+
                 cd_key = f"{ticker.upper()}:{action}"
                 now_ts = time.time()
                 with self._lock:
@@ -471,6 +573,10 @@ class AutoTradingDaemon:
                     with self._lock:
                         self._last_order_ts[cd_key] = now_ts
                         self._total_orders += 1
+                        if action == "BUY":
+                            self._open_positions[ticker.upper()] = _lookup_ticker_sector(ticker)
+                        elif action == "SELL":
+                            self._open_positions.pop(ticker.upper(), None)
                     orders_placed += 1
                 else:
                     with self._lock:
@@ -589,6 +695,14 @@ _SINGLETON_LOCK = threading.Lock()
 _GLOBAL_DAEMON: Optional[AutoTradingDaemon] = None
 
 
+def _default_paused_strategies() -> List[str]:
+    try:
+        from data.database import compute_trust_scorecard_db
+        return list(compute_trust_scorecard_db().get("paused_strategies", []))
+    except Exception:
+        return []
+
+
 def get_auto_trader() -> AutoTradingDaemon:
     """Return process-wide singleton AutoTradingDaemon (safe across Streamlit reruns)."""
     global _GLOBAL_DAEMON
@@ -597,5 +711,9 @@ def get_auto_trader() -> AutoTradingDaemon:
             _GLOBAL_DAEMON = AutoTradingDaemon(
                 on_signal=_default_signal_notifier,
                 persist=True,
+                max_open_positions=8,
+                max_per_sector=2,
+                max_daily_loss_pct=3.0,
+                paused_strategies_provider=_default_paused_strategies,
             )
         return _GLOBAL_DAEMON

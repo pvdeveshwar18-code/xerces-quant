@@ -1,0 +1,63 @@
+name: XERCES Autopilot Brief
+
+on:
+  schedule:
+    # Mon-Fri 08:45 IST (03:15 UTC) — Pre-market Action Plan
+    - cron: "15 3 * * 1-5"
+    # Mon-Fri 15:45 IST (10:15 UTC) — EOD Signal Ledger Grading
+    - cron: "15 10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Worker mode (morning, eod, or full)"
+        required: false
+        default: "full"
+      market:
+        description: "Market (IN or US)"
+        required: false
+        default: "IN"
+      capital:
+        description: "Capital pool"
+        required: false
+        default: "100000"
+
+jobs:
+  run-autopilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore SQLite ledger cache
+        uses: actions/cache@v4
+        with:
+          path: data/xerces.db
+          key: xerces-ledger-${{ github.run_id }}
+          restore-keys: |
+            xerces-ledger-
+
+      - name: Run XERCES Autopilot Worker
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "15 10 * * 1-5" ]; then
+            python worker.py --mode eod --market IN --notify
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            python worker.py --mode "${{ github.event.inputs.mode }}" --market "${{ github.event.inputs.market }}" --capital "${{ github.event.inputs.capital }}" --notify
+          else
+            python worker.py --mode morning --market IN --capital 100000 --notify
+          fi
